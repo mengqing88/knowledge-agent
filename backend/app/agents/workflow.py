@@ -459,8 +459,6 @@ class Workflow:
                                      if b["block_id"] in item.relevant_block_ids]})
         else:
             selected = pool
-        # Take relevant spans first. Titles/background no longer fill the per-document cap
-        # before the actual result paragraphs in a lower-ranked chunk are considered.
         sources, counts, size = {}, {}, 0
         with self.sessions.begin() as db:
             snapshot = db.get(Snapshot, state["snapshot_id"])
@@ -508,9 +506,29 @@ class Workflow:
                             info["block_id"] == context_range["block_id"] and
                             start < info["char_end"] and info["char_start"] < end for info in sources.values()))
 
-            for info in infos + [old for old in state["sources"] if "context_for" not in old]:
-                retain(info)
+            # Keep one representative citation per ready subquestion so gap retrieval
+            # can add new evidence without displacing all support for an answered part.
+            previous = {info["id"]: info for info in state["sources"]}
+            ready_citations = dict.fromkeys(
+                review["evidence_ids"][0]
+                for review in (state.get("evidence_readiness") or {}).get("reviews", [])
+                if review["status"] == "ready" and review["evidence_ids"]
+            )
             context_count = 0
+            for evidence_id in ready_citations:
+                info = previous.get(evidence_id)
+                if info is None:
+                    continue
+                anchor_id = info.get("context_for")
+                if not anchor_id:
+                    retain(info)
+                elif anchor_id in previous:
+                    retain(previous[anchor_id])
+                    if context_count < MAX_CONTEXT_RANGES and context_fits(info, anchor_id):
+                        context_count += retain(info)
+
+            for info in infos + [old for old in previous.values() if "context_for" not in old]:
+                retain(info)
             for context_range, anchor_id in attachments:
                 if context_count >= MAX_CONTEXT_RANGES:
                     break
