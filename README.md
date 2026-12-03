@@ -8,10 +8,13 @@
 
 ```powershell
 uv sync --frozen
+.venv\Scripts\python.exe -X utf8 -c "import tiktoken; print(tiktoken.get_encoding('cl100k_base').name)"
 npm.cmd --prefix frontend ci
 npm.cmd --prefix frontend run build
 if (-not (Test-Path -LiteralPath '.env')) { Copy-Item -LiteralPath '.env.example' -Destination '.env' }
 ```
+
+分词词表首次下载需要联网，看到 `cl100k_base` 即可继续。若下载超时，恢复网络后重跑该命令，再启动服务。
 
 在本机 `.env` 中填写聊天服务的 `CHAT_BASE_URL`、`CHAT_API_KEY`、`MODEL`，以及向量服务的 `EMBEDDING_BASE_URL`、`EMBEDDING_API_KEY`、`EMBEDDING_MODEL`。聊天接口按服务选择 `CHAT_API_STYLE=responses` 或 `CHAT_API_STYLE=chat_completions`。两项服务都可使用兼容的本机接口。
 
