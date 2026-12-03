@@ -35,6 +35,9 @@ from app.core.models import (
 DECISIONS = {"reconfirmed", "revision_requested", "dismissed"}
 QUOTE_LIMIT = 1200
 SECTION_LIMIT = 3
+HAN_LINE_WRAP = re.compile(
+    r"(?<=[\u3400-\u4dbf\u4e00-\u9fff])[^\S\r\n]*[\r\n]\s*(?=[\u3400-\u4dbf\u4e00-\u9fff])"
+)
 
 
 def impact_key(answer_id: str, paper_id: str) -> str:
@@ -185,6 +188,7 @@ def _manifest_item(snapshot, paper_id: str):
 
 
 def _normalize_text(value: str) -> str:
+    value = HAN_LINE_WRAP.sub("", value)
     return re.sub(r"\s+", " ", value).strip()
 
 
