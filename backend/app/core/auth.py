@@ -1,6 +1,8 @@
 import hashlib
 import hmac
 import secrets
+import threading
+import time
 from datetime import timedelta, timezone
 from typing import Annotated
 
@@ -47,7 +49,62 @@ def current_user(request: Request, db=Depends(get_db)):
     user = db.get(User, session.user_id)
     if not user:
         raise DomainError("账号不存在", 401)
+    if user.disabled:
+        raise DomainError("账号已停用，请联系管理员", 401, "account_disabled")
     return user
 
 
 CurrentUser = Annotated[User, Depends(current_user)]
+
+
+class LoginThrottle:
+    """Bounded in-memory failure counter per (account, client host).
+
+    A single-process API is the current deployment, so an in-process counter is
+    enough; it is deliberately bounded so a flood of usernames cannot grow it.
+    """
+
+    def __init__(self, max_failures=5, window_seconds=300, max_keys=2048):
+        self.max_failures, self.window_seconds, self.max_keys = max_failures, window_seconds, max_keys
+        self._lock = threading.Lock()
+        self._entries = {}
+
+    def _key(self, username, host):
+        return (username.strip().lower(), host or "")
+
+    def _prune(self, moment):
+        expired = [key for key, (_, first) in self._entries.items() if moment - first > self.window_seconds]
+        for key in expired:
+            self._entries.pop(key, None)
+
+    def blocked_for(self, username, host):
+        """Seconds until another attempt is allowed, or 0 when it is allowed now."""
+        moment = time.monotonic()
+        with self._lock:
+            self._prune(moment)
+            count, first = self._entries.get(self._key(username, host), (0, moment))
+            if count < self.max_failures:
+                return 0
+            return max(1, int(self.window_seconds - (moment - first)))
+
+    def record_failure(self, username, host):
+        moment = time.monotonic()
+        with self._lock:
+            self._prune(moment)
+            if len(self._entries) >= self.max_keys:
+                self._entries.clear()
+            key = self._key(username, host)
+            count, first = self._entries.get(key, (0, moment))
+            self._entries[key] = (count + 1, first)
+
+    def clear(self, username, host):
+        with self._lock:
+            self._entries.pop(self._key(username, host), None)
+
+    def reset(self):
+        with self._lock:
+            self._entries.clear()
+
+
+def client_host(request):
+    return request.client.host if request.client else ""

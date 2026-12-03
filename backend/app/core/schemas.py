@@ -60,6 +60,7 @@ class Reranking(StrictModel):
 
 class SnapshotCreate(StrictModel):
     paper_version_ids: list[str] = Field(min_length=1, max_length=100)
+    mode: Literal["baseline_rag", "full_agent", "without_verifier"] = "full_agent"
 
 
 class RunCreate(StrictModel):
@@ -94,6 +95,7 @@ class Plan(StrictModel):
     needs_clarification: bool = False
     clarification: str | None = Field(None, max_length=1000)
     subquestions: list[Subquestion] = Field(default_factory=list, max_length=5)
+    conversation_summary: str = Field("", max_length=1200)
 
 
 class ToolDecision(StrictModel):
@@ -218,6 +220,37 @@ class AnswerApprovalCreate(StrictModel):
     def rejection_requires_reason(self):
         if self.decision == "reject" and (not self.reason or len(self.reason.strip()) < 3):
             raise ValueError("拒绝答案时请说明原因")
+        return self
+
+
+class MemberDisable(StrictModel):
+    disabled: bool = True
+    confirm_all_corpora: bool = False
+
+
+class MemberPassword(StrictModel):
+    password: str = Field(min_length=8, max_length=128)
+
+
+class AnswerImpactDecision(StrictModel):
+    decision: Literal["reconfirmed", "revision_requested", "dismissed"]
+    impact_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    note: str | None = Field(default=None, max_length=4000)
+
+
+RETENTION_CONFIRM_PHRASE = "清理诊断明细"
+
+
+class RetentionCleanup(StrictModel):
+    days: int = Field(default=90, ge=1, le=3650)
+    categories: list[Literal["run_events", "model_calls"]] = Field(
+        default_factory=lambda: ["run_events", "model_calls"], min_length=1)
+    confirm: str = Field(min_length=1, max_length=50)
+
+    @model_validator(mode="after")
+    def confirm_phrase(self):
+        if self.confirm.strip() != RETENTION_CONFIRM_PHRASE:
+            raise ValueError(f"请输入「{RETENTION_CONFIRM_PHRASE}」确认")
         return self
 
 

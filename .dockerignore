@@ -1,0 +1,45 @@
+# Build context is the repository root (compose `build.context: .`), so everything
+# not listed here is sent to the daemon. Keep local state, credentials and bulky
+# generated artifacts out of the context; the Dockerfile copies only what the image
+# needs (backend/, scripts/, evaluation/, fixtures/, frontend/ sources, uv files).
+
+# Credentials and local config — never bake into an image.
+.env
+.env.*
+!.env.example
+
+# Local virtualenvs and tool caches.
+.venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+.idea/
+
+# Node dependencies and build output; the frontend stage rebuilds dist itself.
+node_modules
+**/node_modules
+frontend/dist
+
+# Runtime data, uploads, generated tmp and logs (hundreds of files locally).
+data/
+tmp/
+*.log
+
+# Version control and assistant/editor workspace state.
+.git/
+.gitignore
+.workbuddy/
+
+# Local evaluation artifacts and one-off review scratch that are not inputs.
+evaluation/runs/
+evaluation/reports/generated-*
+evaluation/results/public-3yuan-v1-bge-offline-v1/
+
+# Personal/non-product material.
+resume/
+项目档案_供简历Agent使用.md
+项目共享说明.md
+TODO.md
+docs/

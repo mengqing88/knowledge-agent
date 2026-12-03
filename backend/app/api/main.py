@@ -1,12 +1,16 @@
 import asyncio
+import base64
+import codecs
 import hashlib
 import json
 import mimetypes
 import os
 import re
+import shutil
 import tempfile
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import quote
@@ -15,7 +19,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, Query, Request, Upload
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import or_, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session as DBSession
 
@@ -33,11 +37,13 @@ from app.core.models import (
     Corpus,
     EvidenceSpan,
     ExternalOperation,
+    IndexRevision,
     MCPInvocation,
     Membership,
     ModelCall,
     Paper,
     PaperVersion,
+    ParseRevision,
     QuestionRun,
     RetrievalRecord,
     ReviewRecord,
@@ -47,6 +53,7 @@ from app.core.models import (
 )
 from app.core.schemas import (
     AnswerApprovalCreate,
+    AnswerImpactDecision,
     CorpusCreate,
     DocumentUpdate,
     ReviewCreate,
@@ -65,11 +72,12 @@ from app.jobs.services import (
     owned_version,
     published_answer_data,
     run_data,
-    source_hash_key,
     version_data,
 )
+from app.knowledge import impact as impact_module
 from app.knowledge.evidence import evidence_data
 from app.knowledge.ingestion import SUPPORTED_SUFFIXES
+from app.knowledge.retrieval_capacity import capacity_report, context_retrieval_enabled
 
 settings = get_settings()
 
@@ -80,7 +88,7 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="团队知识库智能问答", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="团队知识库", version="0.2.0", lifespan=lifespan)
 DB = Annotated[DBSession, Depends(get_db)]
 
 
@@ -96,6 +104,91 @@ async def database_error(_request, _exc):
     return JSONResponse({"detail": "数据库不可用，请启动 PostgreSQL 并执行迁移"}, status_code=503)
 
 
+def _bge_status():
+    python = Path(settings.local_reranker_python)
+    manifest = Path(settings.local_reranker_model) / "download-manifest.json"
+    ready = python.is_file() and manifest.is_file()
+    return {"status": "ok" if ready else "not_configured",
+            "python_present": python.is_file(), "model_manifest_present": manifest.is_file()}
+
+
+def _redis_status():
+    if not settings.provider_quota_enabled:
+        return {"status": "disabled"}
+    try:
+        import redis
+
+        client = redis.Redis.from_url(settings.provider_quota_redis_url, socket_timeout=0.5,
+                                      socket_connect_timeout=0.5)
+        client.ping()
+        client.close()
+        return {"status": "ok"}
+    except Exception:
+        # Never echo the URL: it may carry a password.
+        return {"status": "failed", "detail": "Redis 不可用"}
+
+
+def _milvus_status():
+    from app.knowledge.vector_store import MilvusVectorStore
+
+    try:
+        store = MilvusVectorStore(settings.model_copy(update={"milvus_timeout_seconds": 2}))
+    except Exception:
+        return {"status": "failed", "detail": "Milvus 客户端不可用"}
+    try:
+        return store.health()
+    finally:
+        store.close()
+
+
+def _worker_status(db):
+    """A queued job nobody picks up is the signal that the worker is stopped."""
+    queued = db.scalar(select(func.count()).select_from(QuestionRun).where(
+        QuestionRun.status == "queued")) or 0
+    oldest = db.scalar(select(func.min(QuestionRun.created_at)).where(QuestionRun.status == "queued"))
+    age = None
+    if oldest is not None:
+        created = oldest if oldest.tzinfo else oldest.replace(tzinfo=timezone.utc)
+        age = max(0.0, (datetime.now(timezone.utc) - created).total_seconds())
+    stale = queued > 0 and age is not None and age > 60
+    return {"status": "failed" if stale else "ok", "queued": queued,
+            "oldest_queued_seconds": round(age, 1) if age is not None else None,
+            "detail": "有排队任务但长时间未被执行，请检查 worker" if stale else None}
+
+
+@app.get("/api/health/live")
+def health_live():
+    """Liveness only: the process serves HTTP. No dependency is touched."""
+    return {"status": "ok"}
+
+
+@app.get("/api/health/ready")
+def health_ready(db: DB, response: Response):
+    """Readiness for a trial: every dependency, with bounded probes and no model calls."""
+    checks = {"database": {"status": "ok"}, "worker": {"status": "unknown"},
+              "redis": {"status": "unknown"}, "milvus": {"status": "unknown"}, "bge": _bge_status()}
+    try:
+        db.execute(text("SELECT 1"))
+        checks["worker"] = _worker_status(db)
+    except Exception:
+        checks["database"] = {"status": "failed", "detail": "数据库不可用"}
+    checks["redis"] = _redis_status()
+    checks["milvus"] = _milvus_status() if db.bind.dialect.name == "postgresql" else {
+        "status": "disabled", "detail": "SQLite 本地演示不连接 Milvus"}
+    failed = [name for name, value in checks.items() if value["status"] == "failed"]
+    if checks["database"]["status"] == "failed":
+        status = "failed"
+    elif failed or checks["bge"]["status"] != "ok":
+        status = "degraded"
+    else:
+        status = "ok"
+    if status == "failed":
+        response.status_code = 503
+    return {"status": status, "failed": failed, "checks": checks, "deployment": "team-local",
+            "model_configured": bool(settings.chat_api_key and settings.model),
+            "embedding_configured": bool(settings.embedding_api_key and settings.embedding_model)}
+
+
 @app.get("/api/health")
 def health(db: DB):
     try:
@@ -104,10 +197,40 @@ def health(db: DB):
                 "model_configured": bool(settings.chat_api_key and settings.model),
                 "embedding_configured": bool(settings.embedding_api_key and settings.embedding_model),
                 "execution": settings.task_backend, "deployment": "team-local",
+                "code_repair": bool(settings.code_repository_root) and Path(settings.code_repository_root).is_dir(),
                 "diagnostic_mode": db.bind.dialect.name != "postgresql"}
     except Exception:
         return JSONResponse({"status": "unavailable", "detail": "数据库不可用，请启动依赖并执行迁移"}, status_code=503)
 
+
+def encode_cursor(row) -> str:
+    payload = f"{row.created_at.isoformat()}|{row.id}"
+    return base64.urlsafe_b64encode(payload.encode()).decode().rstrip("=")
+
+
+def decode_cursor(value: str):
+    try:
+        padded = value + "=" * (-len(value) % 4)
+        created_at, identifier = base64.urlsafe_b64decode(padded).decode().split("|", 1)
+        return datetime.fromisoformat(created_at), identifier
+    except (ValueError, UnicodeDecodeError, TypeError):
+        raise DomainError("分页游标无效，请重新加载列表", 400, "bad_cursor") from None
+
+
+def page_of(query, model, db, limit: int, cursor: str | None):
+    """Keyset pagination on (created_at, id) so new rows cannot shift a page.
+
+    The body stays a plain list for compatibility; the next cursor travels in the
+    ``X-Next-Cursor`` header and is absent on the last page.
+    """
+    if cursor:
+        created_at, identifier = decode_cursor(cursor)
+        query = query.where(or_(model.created_at < created_at,
+                                and_(model.created_at == created_at, model.id < identifier)))
+    rows = list(db.scalars(query.order_by(model.created_at.desc(), model.id.desc()).limit(limit + 1)))
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    return rows, (encode_cursor(rows[-1]) if has_more and rows else None)
 
 @app.get("/api/corpora")
 def corpora(db: DB, user: CurrentUser):
@@ -138,9 +261,42 @@ def papers(corpus_id: str, user: CurrentUser, db: DB, include_history: bool = Fa
     return [version_data(v, p) for v, p in db.execute(stmt.order_by(PaperVersion.created_at.desc()))]
 
 
+def inspect_upload(file, suffix: str, max_mb: int) -> tuple[int, str]:
+    """Validate and hash the spooled file without creating a second full copy."""
+    chunk_size = 1024 * 1024
+    part = file.read(chunk_size)
+    if not part or (suffix == ".pdf" and b"%PDF-" not in part[:1024]):
+        raise DomainError("文件为空或内容与 PDF 格式不符")
+    if suffix in (".docx", ".xlsx") and not part.startswith(b"PK"):
+        raise DomainError(f"文件内容不是有效的 {suffix}")
+    decoder = codecs.getincrementaldecoder("utf-8-sig")() if suffix not in (".pdf", ".docx", ".xlsx") else None
+    has_null = False
+    size = 0
+    sha256 = hashlib.sha256()
+    try:
+        while part:
+            size += len(part)
+            if size > max_mb * chunk_size:
+                raise DomainError(f"文件超过 {max_mb} MB 限制", 413)
+            if decoder is not None:
+                decoder.decode(part)
+                has_null |= b"\x00" in part
+            sha256.update(part)
+            part = file.read(chunk_size)
+        if decoder is not None:
+            decoder.decode(b"", final=True)
+    except UnicodeError:
+        raise DomainError("文本类文件需要使用 UTF-8 编码") from None
+    if has_null:
+        raise DomainError("文本类文件不能包含二进制内容")
+    file.seek(0)
+    return size, sha256.hexdigest()
+
+
 @app.post("/api/corpora/{corpus_id}/papers", status_code=202)
 def upload(corpus_id: str, user: CurrentUser, db: DB, file: UploadFile = File(...), title: str = Form(""),
-                 paper_id: str | None = Form(None), folder: str = Form(""), tags: str = Form("")):
+           paper_id: str | None = Form(None), folder: str = Form(""), tags: str = Form(""),
+           idempotency_key: Annotated[str | None, Header(min_length=8, max_length=128)] = None):
     require_role(db, corpus_id, user.id, "editor")
     filename = Path((file.filename or "document.pdf").replace("\\", "/")).name[:255]
     metadata = DocumentUpdate(title=title.strip() or Path(filename).stem,
@@ -151,42 +307,62 @@ def upload(corpus_id: str, user: CurrentUser, db: DB, file: UploadFile = File(..
     suffix = Path(filename).suffix.lower()
     if suffix not in SUPPORTED_SUFFIXES:
         raise DomainError("支持 PDF、DOCX、Markdown、TXT、CSV/TSV、JSON/JSONL、HTML 和 XLSX")
+
+    def request_fingerprint(file_sha):
+        return digest([corpus_id, paper_id, filename, metadata.model_dump(), file_sha])
+
+    def find_replayed_upload(request_sha):
+        if idempotency_key is None:
+            return None
+        existing = db.scalar(select(PaperVersion).where(
+            PaperVersion.uploaded_by_id == user.id,
+            PaperVersion.idempotency_key == idempotency_key))
+        if not existing:
+            return None
+        existing_paper = db.get(Paper, existing.paper_id)
+        if (not existing_paper or existing_paper.corpus_id != corpus_id or existing_paper.deleted or
+                existing.upload_request_sha256 != request_sha):
+            raise DomainError("幂等键已用于其他上传请求", 409)
+        return version_data(existing, existing_paper)
+
+    existing = db.scalar(select(PaperVersion).where(
+        PaperVersion.uploaded_by_id == user.id,
+        PaperVersion.idempotency_key == idempotency_key)) if idempotency_key else None
+    if existing:
+        _, file_sha = inspect_upload(file.file, suffix, settings.max_upload_mb)
+        request_sha = request_fingerprint(file_sha)
+        existing_paper = db.get(Paper, existing.paper_id)
+        if (not existing_paper or existing_paper.corpus_id != corpus_id or existing_paper.deleted or
+                existing.upload_request_sha256 != request_sha):
+            raise DomainError("幂等键已用于其他上传请求", 409)
+        return version_data(existing, existing_paper)
+
     lock_workload(db)
     admit_job(db, settings)
     db.rollback()
-    data = bytearray()
-    try:
-        while part := file.file.read(1024 * 1024):
-            data.extend(part)
-            if len(data) > settings.max_upload_mb * 1024 * 1024:
-                raise DomainError(f"文件超过 {settings.max_upload_mb} MB 限制", 413)
-    finally:
-        file.file.close()
-    if not data or (suffix == ".pdf" and b"%PDF-" not in data[:1024]):
-        raise DomainError("文件为空或内容与 PDF 格式不符")
-    if suffix in (".docx", ".xlsx") and not data.startswith(b"PK"):
-        raise DomainError(f"文件内容不是有效的 {suffix}")
-    if suffix not in (".pdf", ".docx", ".xlsx"):
-        try:
-            data.decode("utf-8-sig")
-        except UnicodeError:
-            raise DomainError("文本类文件需要使用 UTF-8 编码") from None
-        if b"\x00" in data:
-            raise DomainError("文本类文件不能包含二进制内容")
+    byte_size, file_sha = inspect_upload(file.file, suffix, settings.max_upload_mb)
     corpus = db.get(Corpus, corpus_id)
     db.refresh(corpus, with_for_update=True)
     require_role(db, corpus_id, user.id, "editor")
-    digest, storage_key = source_hash_key(bytes(data), suffix)
+    storage_key = f"{file_sha}{suffix}"
+    request_sha = request_fingerprint(file_sha)
+    replayed = find_replayed_upload(request_sha)
+    if replayed:
+        return replayed
     duplicate_version = db.scalar(select(PaperVersion).join(Paper).where(
-        Paper.corpus_id == corpus_id, Paper.deleted.is_(False), PaperVersion.sha256 == digest))
+        Paper.corpus_id == corpus_id, Paper.deleted.is_(False), PaperVersion.sha256 == file_sha))
     if duplicate_version:
+        replayed = find_replayed_upload(request_sha)
+        if replayed:
+            return replayed
         if paper and duplicate_version.paper_id == paper.id:
             raise DomainError("该文档已有相同内容的版本", 409)
         raise DomainError("该知识库已有相同内容的文档；如需更新请明确指定原文档", 409)
     settings.storage_dir.mkdir(parents=True, exist_ok=True)
     path, temp = settings.storage_dir / storage_key, settings.storage_dir / f"{uid()}.upload"
     try:
-        temp.write_bytes(data)
+        with temp.open("xb") as staged_file:
+            shutil.copyfileobj(file.file, staged_file, length=1024 * 1024)
         lock_workload(db)
         admit_job(db, settings)
         require_role(db, corpus_id, user.id, "editor")
@@ -205,10 +381,26 @@ def upload(corpus_id: str, user: CurrentUser, db: DB, file: UploadFile = File(..
         paper = Paper(corpus_id=corpus_id, title=metadata.title, folder=metadata.folder, tags=metadata.tags)
         db.add(paper)
         db.flush()
-    version = PaperVersion(paper_id=paper.id, sha256=digest, storage_key=storage_key, filename=filename,
-                           byte_size=len(data), status="uploaded", is_active=False)
+    version = PaperVersion(paper_id=paper.id, sha256=file_sha, storage_key=storage_key, filename=filename,
+                           byte_size=byte_size, status="uploaded", is_active=False,
+                           uploaded_by_id=user.id if idempotency_key else None,
+                           idempotency_key=idempotency_key,
+                           upload_request_sha256=request_sha if idempotency_key else None)
     db.add(version)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        replayed = find_replayed_upload(request_sha)
+        if replayed:
+            return replayed
+        duplicate_version = db.scalar(select(PaperVersion).join(Paper).where(
+            Paper.corpus_id == corpus_id, Paper.deleted.is_(False), PaperVersion.sha256 == file_sha))
+        if duplicate_version:
+            if paper_id and duplicate_version.paper_id == paper_id:
+                raise DomainError("该文档已有相同内容的版本", 409) from None
+            raise DomainError("该知识库已有相同内容的文档；如需更新请明确指定原文档", 409) from None
+        raise
     return version_data(version, paper)
 
 
@@ -227,6 +419,7 @@ def retry_version(version_id: str, user: CurrentUser, db: DB):
         raise DomainError("仅失败的入库任务可以重试", 409)
     admit_job(db, settings)
     version.status, version.error, version.lease_until = "uploaded", None, None
+    version.queued_at = datetime.now(timezone.utc)
     db.commit()
     return version_data(version, paper)
 
@@ -241,6 +434,7 @@ def reindex_version(version_id: str, user: CurrentUser, db: DB):
         raise DomainError("请等待当前入库结束", 409)
     admit_job(db, settings)
     version.status = "uploaded"
+    version.queued_at = datetime.now(timezone.utc)
     db.commit()
     return version_data(version, paper)
 
@@ -315,8 +509,10 @@ def pdf_file(version_id: str, request: Request, user: CurrentUser, db: DB):
 
 
 @app.post("/api/corpora/{corpus_id}/snapshots", status_code=201)
-def snapshot(corpus_id: str, user: CurrentUser, body: SnapshotCreate, db: DB):
-    snap = create_snapshot(db, corpus_id, body.paper_version_ids, user.id)
+def snapshot(corpus_id: str, user: CurrentUser, body: SnapshotCreate, db: DB,
+             idempotency_key: Annotated[str | None, Header(min_length=8, max_length=128)] = None):
+    snap = create_snapshot(db, corpus_id, body.paper_version_ids, user.id, settings, body.mode,
+                           key=idempotency_key)
     return {"id": snap.id, "corpus_id": snap.corpus_id, "manifest": snap.manifest}
 
 
@@ -327,6 +523,37 @@ def read_snapshot(snapshot_id: str, user: CurrentUser, db: DB):
             "created_at": snap.created_at.isoformat()}
 
 
+@app.post("/api/corpora/{corpus_id}/snapshot-capacity")
+def snapshot_capacity_preview(corpus_id: str, body: SnapshotCreate, user: CurrentUser, db: DB):
+    """Read-only preflight: how much of the retrieval budget this selection uses.
+
+    Mirrors the hard check in `validate_snapshot_capacity`, but returns the numbers
+    and the largest contributors so the page can ask the user to narrow the scope
+    before a snapshot or a question is created.
+    """
+    require_role(db, corpus_id, user.id)
+    index_ids, labels = [], {}
+    for version_id in dict.fromkeys(body.paper_version_ids):
+        version, paper = owned_version(db, version_id, user.id)
+        if (paper.corpus_id != corpus_id or paper.deleted or version.status != "ready"
+                or not version.is_active):
+            raise DomainError("只能选择本知识库中已就绪且启用的文档版本", 409)
+        index_id = db.scalar(select(IndexRevision.id).join(
+            ParseRevision, IndexRevision.parse_revision_id == ParseRevision.id).where(
+            ParseRevision.paper_version_id == version_id, IndexRevision.status == "ready",
+            ParseRevision.status == "ready").order_by(IndexRevision.created_at.desc()).limit(1))
+        if not index_id:
+            raise DomainError("论文索引尚未就绪", 409)
+        index_ids.append(index_id)
+        labels[index_id] = f"{paper.title} / {version.filename}"
+    if not context_retrieval_enabled(settings, body.mode):
+        return {"applies": False, "mode": body.mode,
+                "detail": "单轮 RAG 对照模式不走中文词法索引，不占用该容量上限",
+                "allowed": True, "documents": len(index_ids)}
+    report = capacity_report(db, index_ids, settings, labels)
+    return {"applies": True, "mode": body.mode, **report}
+
+
 @app.post("/api/question-runs", status_code=202)
 def ask(body: RunCreate, user: CurrentUser, db: DB, idempotency_key: Annotated[str, Header(min_length=8, max_length=128)]):
     run = create_run(db, body, idempotency_key, user.id, settings)
@@ -334,11 +561,16 @@ def ask(body: RunCreate, user: CurrentUser, db: DB, idempotency_key: Annotated[s
 
 
 @app.get("/api/corpora/{corpus_id}/question-runs")
-def history(corpus_id: str, user: CurrentUser, db: DB):
+def history(corpus_id: str, user: CurrentUser, db: DB, response: Response,
+            limit: int = Query(50, ge=1, le=100),
+            cursor: Annotated[str | None, Query(max_length=200)] = None):
     owned(db, Corpus, corpus_id, user.id)
-    rows = db.scalars(select(QuestionRun).join(Snapshot).where(
-        Snapshot.corpus_id == corpus_id, QuestionRun.owner_id == user.id).order_by(
-        QuestionRun.created_at.desc()).limit(100))
+    query = select(QuestionRun).join(Snapshot).where(
+        Snapshot.corpus_id == corpus_id, QuestionRun.owner_id == user.id)
+    rows, next_cursor = page_of(query, QuestionRun, db, limit, cursor)
+    if next_cursor:
+        response.headers["X-Next-Cursor"] = next_cursor
+    response.headers["X-Page-Size"] = str(limit)
     return [{"id": r.id, "question": r.question, "status": r.status, "created_at": r.created_at.isoformat()}
             for r in rows]
 
@@ -469,12 +701,69 @@ def trace(run_id: str, user: CurrentUser, db: DB):
 
 
 @app.get("/api/corpora/{corpus_id}/answer-reviews")
-def pending_answer_reviews(corpus_id: str, user: CurrentUser, db: DB):
+def pending_answer_reviews(corpus_id: str, user: CurrentUser, db: DB, response: Response,
+                           limit: int = Query(50, ge=1, le=100),
+                           cursor: Annotated[str | None, Query(max_length=200)] = None):
     require_role(db, corpus_id, user.id, "editor")
-    runs = db.scalars(select(QuestionRun).join(Snapshot).where(
-        Snapshot.corpus_id == corpus_id, QuestionRun.status == "review_pending"
-    ).order_by(QuestionRun.created_at).limit(100))
+    query = select(QuestionRun).join(Snapshot).where(
+        Snapshot.corpus_id == corpus_id, QuestionRun.status == "review_pending")
+    runs, next_cursor = page_of(query, QuestionRun, db, limit, cursor)
+    if next_cursor:
+        response.headers["X-Next-Cursor"] = next_cursor
+    response.headers["X-Page-Size"] = str(limit)
     return [{"run": run_data(db, run, user.id)} for run in runs]
+
+
+def _reviewable_answer(db, answer_id: str, user_id: str):
+    """Published answer plus the corpus that owns its snapshot, for editor checks."""
+    answer = db.get(AnswerRevision, answer_id)
+    if not answer:
+        raise DomainError("答案不存在", 404)
+    run = db.get(QuestionRun, answer.run_id)
+    snapshot = db.get(Snapshot, run.snapshot_id) if run else None
+    if not snapshot:
+        raise DomainError("答案不存在", 404)
+    require_role(db, snapshot.corpus_id, user_id, "editor")
+    return answer, snapshot.corpus_id, run
+
+
+@app.get("/api/corpora/{corpus_id}/answer-impacts")
+def answer_impacts(corpus_id: str, user: CurrentUser, db: DB):
+    """Published answers whose bound document version changed after publication."""
+    require_role(db, corpus_id, user.id, "editor")
+    return impact_module.detect(db, corpus_id)
+
+
+@app.get("/api/answers/{answer_id}/impact/{paper_id}")
+def answer_impact(answer_id: str, paper_id: str, user: CurrentUser, db: DB):
+    answer, _, _ = _reviewable_answer(db, answer_id, user.id)
+    return impact_module.detail(db, answer.id, paper_id)
+
+
+@app.post("/api/answers/{answer_id}/impact/{paper_id}/review")
+def review_answer_impact(answer_id: str, paper_id: str, body: AnswerImpactDecision,
+                         user: CurrentUser, db: DB):
+    answer, _, _ = _reviewable_answer(db, answer_id, user.id)
+    record = impact_module.decide(db, answer, paper_id, body.decision, body.impact_sha256,
+                                  body.note, user.id)
+    db.commit()
+    return {"id": record.id, "answer_id": record.answer_id, "paper_id": record.paper_id,
+            "status": record.status, "reason": record.reason, "note": record.note,
+            "reviewer_id": record.reviewer_id,
+            "decided_at": record.decided_at.isoformat() if record.decided_at else None}
+
+
+@app.post("/api/answers/{answer_id}/impact/{paper_id}/revision", status_code=202)
+def start_impact_revision(answer_id: str, paper_id: str, user: CurrentUser, db: DB):
+    """Launch a version-bound revision from a `revision_requested` review.
+
+    Idempotent: the same reviewed state restores the same run; a newer document
+    version requires a fresh review before another revision can start.
+    """
+    answer, _, _ = _reviewable_answer(db, answer_id, user.id)
+    revision = impact_module.start_revision(db, answer, paper_id, user.id, settings)
+    db.commit()
+    return run_data(db, revision, user.id)
 
 
 @app.get("/api/answers/{answer_id}")

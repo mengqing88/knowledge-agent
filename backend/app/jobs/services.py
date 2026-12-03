@@ -1,7 +1,7 @@
 import hashlib
 from datetime import timedelta
 
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.agents.governance import digest, freeze_execution
@@ -27,8 +27,10 @@ from app.core.models import (
 )
 from app.jobs.capacity import admit_job, lock_workload, running_jobs
 from app.knowledge.evidence import evidence_data
+from app.knowledge.retrieval_capacity import context_retrieval_enabled, validate_snapshot_capacity
 
 TERMINAL = {"completed", "failed", "cancelled", "review_pending", "rejected"}
+RAW_HISTORY_QUESTION_LIMIT = 4
 
 
 def owned(db, model, object_id: str, owner_id: str):
@@ -68,10 +70,25 @@ def version_data(version, paper):
             "file_url": f"/api/paper-versions/{version.id}/file"}
 
 
-def create_snapshot(db, corpus_id, version_ids, owner_id):
+def create_snapshot(db, corpus_id, version_ids, owner_id, settings=None, mode="full_agent", *, key=None):
     owned(db, Corpus, corpus_id, owner_id)
-    manifest = []
-    for version_id in dict.fromkeys(version_ids):
+    version_ids = list(dict.fromkeys(version_ids))
+    request_sha256 = digest([corpus_id, mode, sorted(version_ids)]) if key is not None else None
+
+    def existing_snapshot():
+        existing = db.scalar(select(Snapshot).where(Snapshot.owner_id == owner_id,
+                                                   Snapshot.idempotency_key == key))
+        if existing and existing.request_sha256 != request_sha256:
+            raise DomainError("幂等键已用于其他快照请求", 409)
+        return existing
+
+    if key is not None:
+        existing = existing_snapshot()
+        if existing:
+            return existing
+
+    manifest, capacity_labels = [], {}
+    for version_id in version_ids:
         version, paper = owned_version(db, version_id, owner_id)
         if (paper.corpus_id != corpus_id or paper.deleted or
                 version.status != "ready" or not version.is_active):
@@ -92,9 +109,22 @@ def create_snapshot(db, corpus_id, version_ids, owner_id):
                          "embedding_dimensions": index.embedding_dimensions,
                          "vector_backend": index.vector_backend,
                          "vector_collection": index.vector_collection})
-    snapshot = Snapshot(id=uid(), corpus_id=corpus_id, owner_id=owner_id, manifest=manifest)
+        capacity_labels[index.id] = f"{paper.title} / {version.filename}"
+    if settings and context_retrieval_enabled(settings, mode):
+        validate_snapshot_capacity(db, [item["index_revision_id"] for item in manifest], settings, capacity_labels)
+    snapshot = Snapshot(id=uid(), corpus_id=corpus_id, owner_id=owner_id, manifest=manifest,
+                        idempotency_key=key, request_sha256=request_sha256)
     db.add(snapshot)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if key is not None:
+            owned(db, Corpus, corpus_id, owner_id)
+            existing = existing_snapshot()
+            if existing:
+                return existing
+        raise
     return snapshot
 
 
@@ -124,6 +154,9 @@ def create_run(db, request, key: str, owner_id: str, settings, replay_of=None):
 
     if existing:
         return validate_existing(existing)
+    if context_retrieval_enabled(settings, request.mode):
+        labels = {item["index_revision_id"]: item["title"] for item in snapshot.manifest}
+        validate_snapshot_capacity(db, [item["index_revision_id"] for item in snapshot.manifest], settings, labels)
     admit_job(db, settings, owner_id)
     if request.parent_run_id:
         parent = owned(db, QuestionRun, request.parent_run_id, owner_id)
@@ -133,8 +166,20 @@ def create_run(db, request, key: str, owner_id: str, settings, replay_of=None):
             raise DomainError("请等待上一问结束", 409)
     for member in snapshot.manifest:
         owned_version(db, member["paper_version_id"], owner_id)
-    context, parent_id = [], request.parent_run_id
-    for _ in range(4):
+    context, questions_to_compress, conversation_summary = [], [], ""
+    parent_id = request.parent_run_id
+    if parent_id:
+        first_parent = owned(db, QuestionRun, parent_id, owner_id)
+        parent_state = first_parent.state or {}
+        plan = parent_state.get("plan", {})
+        summary_from_state = parent_state.get("conversation_summary")
+        if parent_state.get("history_compaction_applied"):
+            conversation_summary = summary_from_state or ""
+        else:
+            conversation_summary = (summary_from_state or plan.get("conversation_summary") or
+                                    first_parent.config.get("conversation_summary", ""))
+            questions_to_compress.extend(first_parent.config.get("questions_to_compress", []))
+    for _ in range(RAW_HISTORY_QUESTION_LIMIT + 1):
         if not parent_id:
             break
         parent = owned(db, QuestionRun, parent_id, owner_id)
@@ -142,12 +187,21 @@ def create_run(db, request, key: str, owner_id: str, settings, replay_of=None):
             raise DomainError("追问上下文不属于当前快照", 403)
         context.append(parent.question)
         parent_id = parent.parent_run_id
+    context.reverse()
+    if len(context) > RAW_HISTORY_QUESTION_LIMIT:
+        questions_to_compress.extend(context[:-RAW_HISTORY_QUESTION_LIMIT])
+        context = context[-RAW_HISTORY_QUESTION_LIMIT:]
+    questions_to_compress = list(dict.fromkeys(questions_to_compress))
+    if request.mode == "baseline_rag":
+        conversation_summary, questions_to_compress = "", []
     run = QuestionRun(id=uid(), owner_id=owner_id, snapshot_id=snapshot.id,
                       question=request.question, parent_run_id=request.parent_run_id, mode=request.mode,
                       idempotency_key=key, status="queued",
-                      config=freeze_execution(settings, snapshot, request.question, context[::-1],
+                      config=freeze_execution(settings, snapshot, request.question, context,
                           freeze_memory_context(db, owner_id, snapshot.corpus_id, request.question,
-                                                digest(snapshot.manifest)), replay_of=replay_of))
+                                                digest(snapshot.manifest)), replay_of=replay_of,
+                          conversation_summary=conversation_summary,
+                          questions_to_compress=questions_to_compress))
     try:
         db.add(run)
         db.flush()
@@ -197,8 +251,25 @@ def claim_job(session_factory, settings):
             QuestionRun.cancel_requested.is_(False),
             ((QuestionRun.status == "queued") | ((QuestionRun.status == "running") &
               (QuestionRun.lease_until < now()))),
-        ).order_by(QuestionRun.created_at).with_for_update(skip_locked=True).limit(1))
-        if run:
+        ).order_by(case((QuestionRun.status == "running", 0), else_=1),
+                   QuestionRun.created_at).with_for_update(skip_locked=True).limit(1)
+            .execution_options(populate_existing=True))
+        version = db.scalar(select(PaperVersion).where(
+            (PaperVersion.status == "uploaded") | (PaperVersion.status.in_(["parsing", "indexing"]) &
+                                                   (PaperVersion.lease_until < now())),
+        ).join(Paper).where(Paper.deleted.is_(False)).order_by(
+            case((PaperVersion.status.in_(["parsing", "indexing"]), 0), else_=1),
+            PaperVersion.created_at).with_for_update(of=PaperVersion, skip_locked=True).limit(1)
+            .execution_options(populate_existing=True))
+
+        def priority(item):
+            recovering = (item.status == "running" if isinstance(item, QuestionRun) else
+                          item.status in {"parsing", "indexing"})
+            return 0 if recovering else 1, item.created_at
+
+        job = min((item for item in (run, version) if item is not None), key=priority, default=None)
+        if isinstance(job, QuestionRun):
+            run = job
             run.status = "running"
             run.attempt += 1
             run.lease_until = now() + timedelta(seconds=settings.worker_lease_seconds)
@@ -208,12 +279,10 @@ def claim_job(session_factory, settings):
                 "attempt": run.attempt,
             })
             return "run", run.id, run.attempt
-        version = db.scalar(select(PaperVersion).where(
-            (PaperVersion.status == "uploaded") | (PaperVersion.status.in_(["parsing", "indexing"]) &
-                                                   (PaperVersion.lease_until < now())),
-        ).join(Paper).where(Paper.deleted.is_(False)).order_by(
-            PaperVersion.created_at).with_for_update(of=PaperVersion, skip_locked=True).limit(1))
-        if version:
+        if isinstance(job, PaperVersion):
+            version = job
+            if version.status in {"parsing", "indexing"}:
+                version.queued_at = version.lease_until
             version.status = "parsing"
             version.attempt += 1
             version.lease_until = now() + timedelta(seconds=settings.worker_lease_seconds)
@@ -293,6 +362,15 @@ def run_data(db, run, viewer_id: str | None = None):
     if visible_answer:
         answer_payload = (published_answer_data(db, visible_answer, viewer_id)
                           if run.status == "completed" else answer_data(db, visible_answer, viewer_id))
+    # Retrieval degradations are surfaced so the page can distinguish a stopped or
+    # narrowed search from a genuinely missing source.
+    degradations = [{"kind": event.kind, "round": event.payload.get("round"),
+                     "code": event.payload.get("code"), "stage": event.payload.get("stage"),
+                     "message": event.payload.get("message")}
+                    for event in db.scalars(select(RunEvent).where(
+                        RunEvent.run_id == run.id,
+                        RunEvent.kind.in_(("retrieval_degraded", "local_rerank_degraded")),
+                    ).order_by(RunEvent.seq).limit(5))]
     return {"id": run.id, "request_id": run.id, "question": run.question, "snapshot_id": run.snapshot_id,
             "is_owner": viewer_id == run.owner_id,
             "corpus_id": snapshot.corpus_id, "parent_run_id": run.parent_run_id,
@@ -301,6 +379,7 @@ def run_data(db, run, viewer_id: str | None = None):
             "created_at": run.created_at.isoformat(),
             "answer": answer_payload,
             "answer_sha256": answer_content_hash(answer_payload) if answer_payload is not None else None,
+            "degradations": degradations,
             "answer_review": ({"decision": review.decision, "reason": review.reason}
                               if review and viewer_id == run.owner_id else None)}
 

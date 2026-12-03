@@ -46,6 +46,95 @@ services:
       retries: 30
       start_period: 60s
     restart: unless-stopped
+  migrate:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    command: ["python", "scripts/manage.py", "migrate"]
+    environment: &app_env
+      DATABASE_URL: postgresql+psycopg://paperqa:paperqa@db:5432/paperqa
+      STORAGE_DIR: /data/files
+      KB_RUNTIME_DIR: /data
+      MILVUS_URI: http://milvus:19530
+      MILVUS_DB_NAME: default
+      CELERY_BROKER_URL: redis://redis:6379/0
+      # Shared provider quota must reach the compose redis service, not the
+      # container's own 127.0.0.1 (the config.py default is a host-side address).
+      PROVIDER_QUOTA_REDIS_URL: redis://redis:6379/0
+      TASK_BACKEND: celery
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+      CHAT_BASE_URL: ${CHAT_BASE_URL:-}
+      CHAT_API_KEY: ${CHAT_API_KEY:-}
+      CHAT_API_STYLE: ${CHAT_API_STYLE:-responses}
+      CHAT_JSON_SCHEMA_ENABLED: ${CHAT_JSON_SCHEMA_ENABLED:-false}
+      MODEL: ${MODEL:-}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-0}
+      RETRIEVAL_STRATEGY: ${RETRIEVAL_STRATEGY:-facet_context}
+      MODEL_TIMEOUT_SECONDS: ${MODEL_TIMEOUT_SECONDS:-45}
+      MAX_RUN_SECONDS: ${MAX_RUN_SECONDS:-240}
+    volumes:
+      - paperqa_files:/data
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      milvus:
+        condition: service_healthy
+    restart: "no"
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    command: ["uvicorn", "app.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment: *app_env
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - paperqa_files:/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+  worker:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    command: ["python", "scripts/manage.py", "celery"]
+    healthcheck:
+      disable: true
+    environment: *app_env
+    volumes:
+      - paperqa_files:/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+  beat:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    command: ["python", "scripts/manage.py", "beat"]
+    healthcheck:
+      disable: true
+    environment: *app_env
+    volumes:
+      - paperqa_beat:/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
 volumes:
   paperqa_pg:
   paperqa_milvus:
+  paperqa_files:
+  paperqa_beat:

@@ -13,7 +13,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["api", "worker", "doctor", "migrate", "migrate-vectors",
+    parser.add_argument("command", choices=["api", "worker", "doctor", "preflight", "migrate", "migrate-vectors",
                                             "init-admin", "celery", "beat"])
     args, rest = parser.parse_known_args()
     sys.argv = [sys.argv[0], *rest]
@@ -23,7 +23,7 @@ def main():
     elif args.command == "worker":
         from app.jobs.worker import main as worker
         worker()
-    elif args.command in ("doctor", "migrate-vectors"):
+    elif args.command in ("doctor", "preflight", "migrate-vectors"):
         from app.cli import main as cli
         sys.argv.insert(1, args.command)
         return cli()
@@ -40,6 +40,12 @@ def main():
     else:
         from alembic import command
         from alembic.config import Config
+        from app.core.db import engine
+
+        if engine.dialect.name == "sqlite":
+            # The demo API, worker and lease renewal use separate connections.
+            with engine.connect() as connection:
+                connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one()
         command.upgrade(Config(str(ROOT / "alembic.ini")), "head")
 
 

@@ -55,8 +55,33 @@ export function runProgress(run: Run, events: RunEvent[]) {
 }
 
 export function elapsedTime(createdAt: string, now: number) {
-  // The API's UTC datetime is sometimes serialized without an explicit offset.
-  const utc = /(?:Z|[+-]\d\d:\d\d)$/i.test(createdAt) ? createdAt : `${createdAt}Z`
-  const seconds = Math.max(0, Math.floor((now - Date.parse(utc)) / 1000)) || 0
+  const seconds = elapsedSeconds(createdAt, now)
   return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
+}
+
+function elapsedSeconds(createdAt: string, now: number) {
+  const utc = /(?:Z|[+-]\d\d:\d\d)$/i.test(createdAt) ? createdAt : `${createdAt}Z`
+  return Math.max(0, Math.floor((now - Date.parse(utc)) / 1000)) || 0
+}
+
+export function runTiming(run: Run, events: RunEvent[], now: number) {
+  const attempt = Math.max(run.attempt, ...events.map(event => event.attempt))
+  const starts = events.filter(event => event.kind === 'started' && typeof event.created_at === 'string')
+  const firstStart = starts.find(event => event.attempt === 1) || starts[0]
+  const currentStart = starts.filter(event => event.attempt === attempt).at(-1)
+  const queueEnd = firstStart ? Date.parse(
+    /(?:Z|[+-]\d\d:\d\d)$/i.test(firstStart.created_at) ? firstStart.created_at : `${firstStart.created_at}Z`,
+  ) : now
+  const queue = elapsedTime(run.created_at, queueEnd)
+  return {
+    queue,
+    execution: currentStart ? elapsedTime(currentStart.created_at, now) : null,
+  }
+}
+
+export function queueWaitTime(createdAt: string, now: number) {
+  const seconds = elapsedSeconds(createdAt, now)
+  const minutes = Math.floor(seconds / 60)
+  const remainder = String(seconds % 60).padStart(2, '0')
+  return minutes < 60 ? `${minutes}:${remainder}` : `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}:${remainder}`
 }

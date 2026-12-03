@@ -4,7 +4,9 @@ import hashlib
 import json
 import re
 import tempfile
+import time
 from collections import defaultdict
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from io import StringIO
 from pathlib import Path
@@ -14,13 +16,22 @@ import pymupdf
 from sqlalchemy import select, update
 
 from app.core.errors import BudgetExhausted, DomainError, InterruptedRun, ProviderError
-from app.core.models import Chunk, IndexRevision, Paper, PaperVersion, ParseRevision, SourceBlock, uid
+from app.core.models import (
+    Chunk,
+    IndexRevision,
+    IngestionTiming,
+    Paper,
+    PaperVersion,
+    ParseRevision,
+    SourceBlock,
+    uid,
+)
 from app.knowledge.chunking import VERSION as CHUNK_CONFIG
 from app.knowledge.chunking import ChunkPolicy, split_blocks
 from app.knowledge.llama_rag import embed_chunks, index_chunks
 from app.knowledge.vector_store import collection_name, production_store
 
-PARSE_CONFIG = f"multiformat-v5-pymupdf-{pymupdf.VersionBind}"
+PARSE_CONFIG = f"multiformat-v7-pymupdf-{pymupdf.VersionBind}"
 SUPPORTED_SUFFIXES = frozenset({
     ".pdf", ".docx", ".md", ".markdown", ".txt", ".csv", ".tsv", ".json", ".jsonl",
     ".html", ".htm", ".xlsx",
@@ -52,12 +63,64 @@ class _VisibleHTML(HTMLParser):
         self.heading_parts = []
         self.hidden_depth = 0
         self.hidden_stack = []
+        self.tables = []
+        self.table_number = 0
 
     def flush(self):
         text = "".join(self.parts).strip()
         if text:
             self.blocks.append((self.section, text))
         self.parts.clear()
+
+    def _finish_table_cell(self, table):
+        if table["cell"] is None:
+            return
+        cell_text = " ".join("".join(table["cell"]).split())
+        if table["row"] is not None:
+            table["row"]["cells"].append(cell_text)
+            table["row"]["header_cells"].append(table["cell_is_header"])
+        table["cell"] = None
+        table["cell_is_header"] = False
+
+    def _finish_table_row(self, table):
+        self._finish_table_cell(table)
+        if table["row"] is None:
+            return
+        row = table["row"]
+        row["is_header"] = row["in_thead"] or bool(row["header_cells"] and all(row["header_cells"]))
+        table["rows"].append(row)
+        table["row"] = None
+
+    def _format_table(self, table):
+        rows = table["rows"]
+        header_index = next((index for index, row in enumerate(rows)
+                             if row["is_header"] and any(row["cells"])), None)
+        headers = None
+        if header_index is not None:
+            headers = [value or f"列{index + 1}" for index, value in enumerate(rows[header_index]["cells"])]
+
+        section_prefix = f"{table['section']} · 表格 {table['index']}"
+        blocks = [(f"{section_prefix} · 标题", caption) for caption in table["captions"]]
+        for row_index, row in enumerate(rows, start=1):
+            cells = row["cells"]
+            if not any(cells):
+                continue
+            if row_index - 1 == header_index:
+                blocks.append((f"{section_prefix} · 表头", " | ".join(headers)))
+                continue
+
+            use_headers = headers if header_index is not None and row_index - 1 > header_index else None
+            fields = []
+            for column_index, value in enumerate(cells):
+                if not value:
+                    continue
+                label = (use_headers[column_index] if use_headers and column_index < len(use_headers)
+                         else f"列{column_index + 1}")
+                fields.append(f"{label}: {value}")
+            if fields:
+                section = f"{section_prefix} · 第 {row_index} 行"
+                blocks.append((section, " | ".join(fields)))
+        return blocks
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
@@ -70,6 +133,41 @@ class _VisibleHTML(HTMLParser):
             self.hidden_stack.append(tag)
             return
         if self.hidden_depth:
+            return
+        if tag == "table":
+            self.flush()
+            self.table_number += 1
+            self.tables.append({"index": self.table_number, "section": self.section or "正文",
+                                "rows": [], "row": None, "cell": None, "cell_is_header": False,
+                                "in_thead": False, "caption": None, "captions": []})
+            return
+        if self.tables:
+            table = self.tables[-1]
+            if tag == "thead":
+                table["in_thead"] = True
+            elif tag == "tr":
+                self._finish_table_row(table)
+                table["row"] = {"cells": [], "header_cells": [], "in_thead": table["in_thead"]}
+            elif tag in {"td", "th"} and table["row"] is not None:
+                self._finish_table_cell(table)
+                table["cell"] = []
+                table["cell_is_header"] = tag == "th"
+            elif tag == "caption" and table["row"] is None:
+                table["caption"] = []
+            elif table["cell"] is not None:
+                if tag == "img":
+                    alt = attributes.get("alt", "").strip()
+                    if alt:
+                        table["cell"].append(f" {alt} ")
+                elif tag in self.block_tags:
+                    table["cell"].append(" ")
+            elif table["caption"] is not None:
+                if tag == "img":
+                    alt = attributes.get("alt", "").strip()
+                    if alt:
+                        table["caption"].append(f" {alt} ")
+                elif tag in self.block_tags:
+                    table["caption"].append(" ")
             return
         if tag in self.heading_tags:
             self.flush()
@@ -91,6 +189,33 @@ class _VisibleHTML(HTMLParser):
                     self.hidden_depth = len(self.hidden_stack)
                     return
             return
+        if self.tables:
+            table = self.tables[-1]
+            if tag == "table":
+                self._finish_table_row(table)
+                table_blocks = self._format_table(self.tables.pop())
+                if self.tables and self.tables[-1]["cell"] is not None:
+                    nested_text = " | ".join(text for _, text in table_blocks)
+                    self.tables[-1]["cell"].append(nested_text)
+                elif self.tables and self.tables[-1]["caption"] is not None:
+                    nested_text = " | ".join(text for _, text in table_blocks)
+                    self.tables[-1]["caption"].append(nested_text)
+                else:
+                    self.blocks.extend(table_blocks)
+            elif tag == "caption" and table["caption"] is not None:
+                caption = " ".join("".join(table["caption"]).split())
+                if caption:
+                    table["captions"].append(caption)
+                table["caption"] = None
+            elif tag in {"td", "th"}:
+                self._finish_table_cell(table)
+            elif tag == "tr":
+                self._finish_table_row(table)
+            elif tag == "thead":
+                table["in_thead"] = False
+            elif table["cell"] is not None and tag in self.block_tags:
+                table["cell"].append(" ")
+            return
         if self.heading_tag == tag:
             text = " ".join("".join(self.heading_parts).split())
             self.heading_tag, self.heading_parts = None, []
@@ -104,6 +229,13 @@ class _VisibleHTML(HTMLParser):
 
     def handle_data(self, data):
         if self.hidden_depth:
+            return
+        if self.tables:
+            cell = self.tables[-1]["cell"]
+            if cell is not None:
+                cell.append(data)
+            elif self.tables[-1]["caption"] is not None:
+                self.tables[-1]["caption"].append(data)
             return
         if self.heading_tag:
             self.heading_parts.append(data)
@@ -250,7 +382,9 @@ def extract_pdf(path: Path, guard=None) -> tuple[list[dict], int, list[str]]:
     except (BudgetExhausted, InterruptedRun):
         raise
     except Exception:
-        raise DomainError("PDF 损坏或无法解析") from None
+        # PyMuPDF's failure traceback can keep the source handle open on Windows.
+        pass
+    raise DomainError("PDF 损坏或无法解析")
 
 
 def clean(text: str) -> str:
@@ -276,13 +410,17 @@ def _text_bytes(path: Path, kind: str) -> str:
             raise DomainError(f"{kind} 需要使用 UTF-8、UTF-16 或 GB18030 编码") from None
 
 
-def _table_rows(rows, section_prefix: str, guard=None, allow_empty=False):
+def _table_rows(rows, section_prefix: str, guard=None, allow_empty=False, numbered_rows=False):
     raw = []
     headers = None
-    for row_number, cells in enumerate(rows, start=1):
+    for record_number, record in enumerate(rows, start=1):
+        if numbered_rows:
+            row_number, cells = record
+        else:
+            row_number, cells = record_number, record
         if guard:
             guard()
-        if row_number > MAX_STRUCTURED_ROWS:
+        if record_number > MAX_STRUCTURED_ROWS:
             raise DomainError(f"结构化表格超过 {MAX_STRUCTURED_ROWS} 行")
         values = ["" if value is None else str(value).strip() for value in cells]
         while values and not values[-1]:
@@ -497,7 +635,15 @@ def extract_document(path: Path, filename: str, guard=None):
             try:
                 rows = csv.reader(StringIO(content, newline=""), delimiter="\t" if suffix == ".tsv" else ",",
                                   strict=True)
-                raw = _table_rows(rows, Path(filename).name, guard)
+
+                def rows_with_source_lines():
+                    previous_line = 0
+                    for cells in rows:
+                        source_line = previous_line + 1
+                        previous_line = rows.line_num
+                        yield source_line, cells
+
+                raw = _table_rows(rows_with_source_lines(), Path(filename).name, guard, numbered_rows=True)
             except DomainError:
                 raise
             except csv.Error:
@@ -586,9 +732,28 @@ def legacy_chunks(blocks: list[SourceBlock], page_heights: dict[int, float], max
     return chunks
 
 
+def ingestion_queue_seconds(version: PaperVersion, started_at: datetime) -> float | None:
+    queued_at = version.queued_at
+    if queued_at is None and version.attempt == 1:
+        queued_at = version.created_at
+    if queued_at is None:
+        return None
+    if queued_at.tzinfo is None:
+        queued_at = queued_at.replace(tzinfo=timezone.utc)
+    return round(max(0.0, (started_at - queued_at).total_seconds()), 3)
+
+
 def ingest_version(session_factory, settings, provider, version_id: str, attempt: int, guard=None,
                    vector_store=None):
-    check = guard or (lambda: None)
+    base_check = guard or (lambda: None)
+
+    def check(immediate=False):
+        """Call the worker guard; immediate re-probes even when the guard throttles."""
+        if not immediate:
+            return base_check()
+        probe_now = getattr(base_check, "immediate", None)
+        return probe_now() if probe_now is not None else base_check()
+
     check()
     with session_factory() as db:
         version = db.get(PaperVersion, version_id)
@@ -596,6 +761,17 @@ def ingest_version(session_factory, settings, provider, version_id: str, attempt
             raise InterruptedRun()
         path = settings.storage_dir / version.storage_key
         filename, expected_hash, expected_size = version.filename, version.sha256, version.byte_size
+        corpus_id = db.scalar(select(Paper.corpus_id).where(Paper.id == version.paper_id))
+        queue_seconds = ingestion_queue_seconds(version, datetime.now(timezone.utc))
+    started = time.monotonic()
+    timing = {"parse": None, "chunk": None, "index": None}
+    phase = {"at": started}
+
+    def mark(name):
+        current = time.monotonic()
+        timing[name] = round(current - phase["at"], 3)
+        phase["at"] = current
+        check()
     suffix = Path(filename).suffix.lower()
     if suffix not in SUPPORTED_SUFFIXES:
         raise DomainError("不支持的文件格式")
@@ -616,6 +792,7 @@ def ingest_version(session_factory, settings, provider, version_id: str, attempt
             raise DomainError("文件哈希或大小与版本不一致，停止入库")
         check()
         raw, page_count, warnings = extract_document(verified_path, filename, check)
+    mark("parse")
     check()
     # Deterministic IDs make retries idempotent without overwriting an old parse.
     parse_id = hashlib.sha256(f"{version_id}:{PARSE_CONFIG}".encode()).hexdigest()[:32]
@@ -624,8 +801,11 @@ def ingest_version(session_factory, settings, provider, version_id: str, attempt
     chunks = build_chunks(blocks, {b["page_index"]: b["page_height"] for b in raw}, guard=check,
                           policy=ChunkPolicy.from_settings(settings), provider=provider,
                           model_name=settings.embedding_model)
+    mark("chunk")
     if not chunks:
         raise DomainError("没有可索引片段")
+    # Leaving the pure compute phase: re-check cancellation and lease state now.
+    check(immediate=True)
     with session_factory.begin() as db:
         changed = db.execute(update(PaperVersion).where(
             PaperVersion.id == version_id, PaperVersion.attempt == attempt, PaperVersion.status == "parsing",
@@ -633,6 +813,7 @@ def ingest_version(session_factory, settings, provider, version_id: str, attempt
         if not changed.rowcount:
             raise InterruptedRun()
     vectors = embed_chunks(chunks, provider, settings.embedding_model, check)
+    check(immediate=True)
     with session_factory.begin() as db:
         # Match the publication lock order: document before its versions.
         # Recheck the association after locking both rows.
@@ -703,3 +884,9 @@ def ingest_version(session_factory, settings, provider, version_id: str, attempt
         version.warnings = warnings
         version.error = None
         version.lease_until = None
+        mark("index")
+        db.add(IngestionTiming(id=uid(), paper_version_id=version_id, corpus_id=corpus_id,
+                               attempt=attempt, status="ready", queue_seconds=queue_seconds,
+                               parse_seconds=timing["parse"], chunk_seconds=timing["chunk"],
+                               index_seconds=timing["index"],
+                               total_seconds=round(time.monotonic() - started, 3)))

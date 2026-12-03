@@ -5,6 +5,12 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 from sqlalchemy import select
 
+from app.agents.evidence_aliases import (
+    alias_evidence_ids,
+    alias_sources,
+    build_aliases,
+    restore_evidence_ids,
+)
 from app.agents.governance import (
     code_identity,
     digest,
@@ -32,6 +38,7 @@ from app.core.models import (
     RetrievalRecord,
     RunEvent,
     Snapshot,
+    SourceBlock,
     now,
     uid,
 )
@@ -39,6 +46,7 @@ from app.core.schemas import Analysis, EvidenceGate, Plan, Reranking, Verificati
 from app.core.security import redact
 from app.jobs.services import check_attempt, emit
 from app.knowledge.evidence import evidence_data, validate_evidence, validate_range
+from app.knowledge.evidence_context import MAX_CONTEXT_RANGE_CHARS, MAX_CONTEXT_RANGES
 from app.knowledge.grounding import coverage_issues, numeric_issues, uncovered_questions
 from app.knowledge.ingestion import index_config
 from app.knowledge.query_rewrite import rewrite_queries
@@ -51,6 +59,8 @@ class AgentState(TypedDict, total=False):
     question: str
     mode: str
     plan: dict
+    conversation_summary: str
+    history_compaction_applied: bool
     sources: list
     seen_chunks: list
     executed_queries: list
@@ -295,9 +305,14 @@ class Workflow:
             state["plan"] = Plan(normalized_question=state["question"], subquestions=[
                 {"id": "q1", "target": state["question"], "queries": [state["question"][:500]]},
             ]).model_dump()
+            state["conversation_summary"] = self.limits.get("conversation_summary", "")
+            state["history_compaction_applied"] = False
         else:
             plan = self.call(state, "Planner", PLANNER,
                              {"question": state["question"], "previous_questions": self.limits.get("previous_questions", context[::-1]),
+                              "conversation_summary": self.limits.get("conversation_summary", ""),
+                              "questions_to_compress": self.limits.get("questions_to_compress", []),
+                              "compress_history": self.limits.get("compress_history", False),
                               "memory_hints": memory_context,
                               "papers": [{"title": m["title"], "paper_version_id": m["paper_version_id"]}
                                          for m in manifest]}, Plan)
@@ -308,6 +323,12 @@ class Workflow:
             if len({q.id for q in plan.subquestions}) != len(plan.subquestions):
                 raise ProviderError("Planner 子问题 ID 重复")
             state["plan"] = plan.model_dump()
+            compressed = plan.conversation_summary.strip()
+            compaction_applied = bool(self.limits.get("compress_history") and compressed)
+            summary = compressed if compaction_applied else self.limits.get("conversation_summary", "")
+            state["conversation_summary"] = summary
+            state["history_compaction_applied"] = compaction_applied
+            state["plan"]["conversation_summary"] = summary
         if self.limits.get("query_rewrite_enabled") and state["plan"]["subquestions"]:
             subs, rewrites = rewrite_queries(state["question"], state["plan"]["subquestions"], snapshot.corpus_id,
                 self.limits.get("query_term_rules", []), self.limits.get("query_max_per_subquestion", 5))
@@ -380,7 +401,8 @@ class Workflow:
                     if not member or not index or index.parse_revision_id != member["parse_revision_id"]:
                         raise DomainError("候选片段索引与快照的解析版本不一致", 409)
                     entry = candidates.setdefault(chunk.id, {"chunk_id": chunk.id, "score": 0.,
-                        "index_id": chunk.index_revision_id, "retrieved_for_subquestion_ids": [], "blocks": []})
+                        "index_id": chunk.index_revision_id, "retrieved_for_subquestion_ids": [],
+                        "blocks": [], "context_ranges": []})
                     entry["score"] += candidate["score"]
                     if sub_id not in entry["retrieved_for_subquestion_ids"]:
                         entry["retrieved_for_subquestion_ids"].append(sub_id)
@@ -394,6 +416,10 @@ class Workflow:
                             validate_range(block.text, source_range["char_start"], source_range["char_end"])
                             entry["blocks"].append({**source_range,
                                 "text": block.text[source_range["char_start"]:source_range["char_end"]]})
+                    if use_context:
+                        for context_range in candidate.get("context_ranges", []):
+                            if context_range not in entry["context_ranges"]:
+                                entry["context_ranges"].append(context_range)
                     candidate.update(title=member["title"], paper_version_id=member["paper_version_id"])
                 db.add(RetrievalRecord(run_id=self.run_id, attempt=self.attempt, round=state["round"],
                                        subquestion_id=sub_id, query=query, rankings=ranked))
@@ -440,27 +466,70 @@ class Workflow:
             snapshot = db.get(Snapshot, state["snapshot_id"])
             tools = ScopedTools(db, snapshot, self.run_id, self.provider, self.settings.embedding_model,
                                 vector_store=self.vector_store)
-            infos = []
+            infos, attachments = [], []
             for candidate in selected:
+                anchors = {}
                 for block in candidate["blocks"]:
                     span = tools.get_evidence_span(block["block_id"], block["char_start"], block["char_end"])
-                    infos.append({**evidence_data(db, span, self.owner_id),
-                                  "retrieved_for_subquestion_ids": candidate["retrieved_for_subquestion_ids"]})
-            for info in infos + state["sources"]:
+                    info = {**evidence_data(db, span, self.owner_id),
+                            "retrieved_for_subquestion_ids": candidate["retrieved_for_subquestion_ids"]}
+                    infos.append(info)
+                    anchors[(span.block_id, span.char_start, span.char_end)] = info
+                for context_range in candidate["context_ranges"]:
+                    anchor = context_range["anchor"]
+                    info = anchors.get((anchor["block_id"], anchor["char_start"], anchor["char_end"]))
+                    if info is not None:
+                        attachments.append((context_range, info["id"]))
+
+            def retain(info):
+                nonlocal size
                 key = info["paper_version_id"]
                 if info["id"] in sources:
                     existing = sources[info["id"]]
                     existing["retrieved_for_subquestion_ids"] = list(dict.fromkeys(
                         existing.get("retrieved_for_subquestion_ids", []) +
                         info.get("retrieved_for_subquestion_ids", [])))
-                    continue
-                if counts.get(key, 0) >= 16 or len(sources) >= 32:
-                    continue
-                if size + len(info["quote"]) > self.limits["max_context_chars"]:
-                    continue
+                    return False
+                if (counts.get(key, 0) >= 16 or len(sources) >= 32 or
+                        size + len(info["quote"]) > self.limits["max_context_chars"]):
+                    return False
                 sources[info["id"]] = info
                 counts[key] = counts.get(key, 0) + 1
                 size += len(info["quote"])
+                return True
+
+            def context_fits(context_range, anchor_id):
+                if anchor_id not in sources:
+                    return False
+                start, end = context_range["char_start"], context_range["char_end"]
+                key = sources[anchor_id]["paper_version_id"]
+                return (0 < end - start <= MAX_CONTEXT_RANGE_CHARS and counts[key] < 16 and
+                        len(sources) < 32 and size + end - start <= self.limits["max_context_chars"] and not any(
+                            info["block_id"] == context_range["block_id"] and
+                            start < info["char_end"] and info["char_start"] < end for info in sources.values()))
+
+            for info in infos + [old for old in state["sources"] if "context_for" not in old]:
+                retain(info)
+            context_count = 0
+            for context_range, anchor_id in attachments:
+                if context_count >= MAX_CONTEXT_RANGES:
+                    break
+                if not context_fits(context_range, anchor_id):
+                    continue
+                anchor = sources[anchor_id]
+                block = db.get(SourceBlock, context_range["block_id"])
+                if not block or block.parse_revision_id != anchor["parse_revision_id"]:
+                    raise DomainError("补充原文与主证据不属于同一解析版本", 409)
+                span = tools.get_evidence_span(block.id, context_range["char_start"], context_range["char_end"])
+                info = {**evidence_data(db, span, self.owner_id),
+                        "retrieved_for_subquestion_ids": anchor["retrieved_for_subquestion_ids"],
+                        "context_for": anchor_id, "context_side": context_range["side"]}
+                context_count += retain(info)
+            for old in state["sources"]:
+                if context_count >= MAX_CONTEXT_RANGES:
+                    break
+                if old.get("context_for") and context_fits(old, old["context_for"]):
+                    context_count += retain(old)
         state.update(sources=list(sources.values()), seen_chunks=sorted(candidates), executed_queries=sorted(queries),
                      pending_queries=[], no_improvement=not (set(sources) - before))
         return self.save(state, "retriever", {"message": "混合检索、精排与原文定位完成", "round": state["round"],
@@ -508,14 +577,16 @@ class Workflow:
     def analyst(self, state):
         with self.sessions() as db:
             memory_context = active_frozen_context(db, self.owner_id, self.limits.get("memory_context", []))
+        aliases = build_aliases(state["sources"])
         analysis = self.call(state, "Analyst", ANALYST, {
-            "question": state["question"], "plan": state["plan"], "sources": state["sources"],
-            "previous_draft": state.get("draft") if state["issues"] else None,
+            "question": state["question"], "plan": state["plan"],
+            "sources": alias_sources(state["sources"], aliases),
+            "previous_draft": alias_evidence_ids(state["draft"], aliases) if state["issues"] else None,
             "verification_feedback": state["issues"],
             "memory_hints": memory_context,
             "evidence_readiness": state.get("evidence_readiness", {}),
         }, Analysis)
-        state["draft"] = analysis.model_dump()
+        state["draft"] = restore_evidence_ids(analysis.model_dump(), aliases)
         state["issues"] = self.deterministic_issues(state)
         if state["mode"] != "full_agent":
             bad = {i["claim_id"] for i in state["issues"]}
@@ -525,11 +596,16 @@ class Workflow:
 
     def verifier(self, state):
         deterministic = self.deterministic_issues(state)
+        aliases = build_aliases(state["sources"])
         verification = self.call(state, "Verifier", VERIFIER, {
-            "question": state["question"], "plan": state["plan"], "draft": state["draft"],
-            "sources": state["sources"], "executed_queries": state["executed_queries"],
+            "question": state["question"], "plan": state["plan"],
+            "draft": alias_evidence_ids(state["draft"], aliases),
+            "sources": alias_sources(state["sources"], aliases),
+            "executed_queries": state["executed_queries"],
             "reference_issues": deterministic,
         }, Verification)
+        verification = Verification.model_validate(
+            restore_evidence_ids(verification.model_dump(), aliases))
         claim_ids = {c["id"] for c in state["draft"]["claims"]}
         if not set(verification.approved_claim_ids) <= claim_ids:
             raise ProviderError("Verifier 返回不存在的论点 ID")
@@ -578,10 +654,12 @@ class Workflow:
                       "reason": "当前检索未提供可用原文", "followup_queries": [q["target"][:500]]}
                       for q in state["plan"]["subquestions"]]}
         else:
-            report = self.call(state, "EvidenceGate", EVIDENCE_GATE, {
-                "question": state["question"], "plan": state["plan"], "sources": state["sources"],
+            aliases = build_aliases(state["sources"])
+            report = restore_evidence_ids(self.call(state, "EvidenceGate", EVIDENCE_GATE, {
+                "question": state["question"], "plan": state["plan"],
+                "sources": alias_sources(state["sources"], aliases),
                 "executed_queries": state["executed_queries"],
-            }, EvidenceGate).model_dump()
+            }, EvidenceGate).model_dump(), aliases)
         readiness = validate_readiness(state["plan"], state["sources"], report, state["executed_queries"])
         state["evidence_readiness"] = readiness
         can_retry = (readiness["pending_queries"] and (state["round"] == 1 or not state["no_improvement"]) and

@@ -8,8 +8,9 @@ function Get-ProjectProcessState($Record, [string]$ProjectRoot) {
     if ($info.ExecutablePath -ne $expectedPython -or $info.CommandLine -notlike '*manage.py*') { return 'unrelated' }
     if ($Record -is [ValueType]) { return 'unverified' }
     if (-not $Record.creation_utc -or -not $Record.command_line) { return 'unverified' }
-    $created = $info.CreationDate.ToUniversalTime().ToString('o')
-    if ($created -ne $Record.creation_utc -or $info.CommandLine -ne $Record.command_line) { return 'unrelated' }
+    try { $recordCreated = ([datetimeoffset]$Record.creation_utc).UtcDateTime }
+    catch { return 'unverified' }
+    if ($info.CreationDate.ToUniversalTime() -ne $recordCreated -or $info.CommandLine -ne $Record.command_line) { return 'unrelated' }
     return 'owned'
 }
 
@@ -24,13 +25,14 @@ function Stop-ProjectProcess($Record, [string]$ProjectRoot) {
     # Windows venv python.exe is a launcher. Its real interpreter child must
     # also be stopped, while the validated launcher is still alive.
     $processId = [int]$Record.pid
+    $recordCreated = ([datetimeoffset]$Record.creation_utc).UtcDateTime
     $managePath = Join-Path $ProjectRoot 'scripts\manage.py'
     $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $processId" -ErrorAction Stop
     foreach ($child in $children) {
         if (-not $child.CommandLine -or -not $child.ExecutablePath -or
             $child.Name -notlike 'python*.exe' -or
             $child.CommandLine.IndexOf($managePath, [StringComparison]::OrdinalIgnoreCase) -lt 0 -or
-            $child.CreationDate.ToUniversalTime() -lt [datetime]::Parse($Record.creation_utc).ToUniversalTime()) { continue }
+            $child.CreationDate.ToUniversalTime() -lt $recordCreated) { continue }
         $current = Get-CimInstance Win32_Process -Filter "ProcessId = $($child.ProcessId)" -ErrorAction Stop
         if ($current -and $current.ParentProcessId -eq $processId -and
             $current.CreationDate -eq $child.CreationDate -and $current.CommandLine -eq $child.CommandLine -and

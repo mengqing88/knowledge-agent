@@ -26,6 +26,9 @@ if (Test-Path -LiteralPath $processFile) {
     Move-Item -LiteralPath $processFile -Destination (Join-Path $RuntimeDir ('processes.stale.' + [Guid]::NewGuid().ToString('N') + '.json'))
     Write-Host '已核实旧记录均为失效 PID 或其他进程；归档记录后继续启动。'
 }
+if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) {
+    throw "端口 $Port 已被占用。请停止当前服务，或使用 -Port 选择其他端口。"
+}
 if ($Demo) {
     $env:DATABASE_URL = 'sqlite:///' + ((Join-Path $RuntimeDir 'team-demo.db') -replace '\\','/')
     $env:CELERY_BROKER_URL = 'sqla+sqlite:///' + ((Join-Path $RuntimeDir 'celery-demo.db') -replace '\\','/')

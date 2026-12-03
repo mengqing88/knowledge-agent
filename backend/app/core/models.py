@@ -52,6 +52,8 @@ class User(Identity, Base):
     __tablename__ = "users"
     username: Mapped[str] = mapped_column(String(80), unique=True)
     password_hash: Mapped[str] = mapped_column(Text)
+    # Account-level: a disabled account cannot log in and its sessions are revoked.
+    disabled: Mapped[bool] = mapped_column(default=False, server_default="false")
 
 
 class LoginSession(Identity, Base):
@@ -80,9 +82,15 @@ class Paper(Identity, Base):
 
 class PaperVersion(Identity, Base):
     __tablename__ = "paper_versions"
-    __table_args__ = (UniqueConstraint("paper_id", "sha256"),)
+    __table_args__ = (
+        UniqueConstraint("paper_id", "sha256"),
+        Index("ux_paper_versions_upload_owner_key", "uploaded_by_id", "idempotency_key", unique=True),
+    )
     paper_id: Mapped[str] = mapped_column(ForeignKey("papers.id"), index=True)
     sha256: Mapped[str] = mapped_column(String(64), index=True)
+    uploaded_by_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    upload_request_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     storage_key: Mapped[str] = mapped_column(String(100))
     filename: Mapped[str] = mapped_column(String(255))
     byte_size: Mapped[int] = mapped_column(Integer)
@@ -91,8 +99,30 @@ class PaperVersion(Identity, Base):
     page_count: Mapped[int | None] = mapped_column(Integer)
     warnings: Mapped[list] = mapped_column(JSON, default=list)
     attempt: Mapped[int] = mapped_column(Integer, default=0)
+    queued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=now)
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     is_active: Mapped[bool] = mapped_column(default=True, server_default="true")
+
+
+class IngestionTiming(Identity, Base):
+    """Per-attempt ingestion phase timings, so the metrics panel can explain latency.
+
+    One row per (version, attempt). A retry writes a new attempt's row; older rows
+    are kept, so a retry never overwrites how long the previous attempt took.
+    ``status`` is the attempt outcome (``ready`` or ``failed``); a phase that did
+    not run (e.g. failure during parsing) has ``None`` for the later phases.
+    """
+    __tablename__ = "ingestion_timings"
+    __table_args__ = (UniqueConstraint("paper_version_id", "attempt"),)
+    paper_version_id: Mapped[str] = mapped_column(ForeignKey("paper_versions.id"), index=True)
+    corpus_id: Mapped[str] = mapped_column(ForeignKey("corpora.id"), index=True)
+    attempt: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(24))
+    queue_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    parse_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    chunk_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    index_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    total_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class ParseRevision(Identity, Base):
@@ -144,9 +174,12 @@ Index("ix_chunks_fts", Chunk.search_vector, postgresql_using="gin")
 
 class Snapshot(Identity, Base):
     __tablename__ = "snapshots"
+    __table_args__ = (Index("ux_snapshots_owner_idempotency_key", "owner_id", "idempotency_key", unique=True),)
     corpus_id: Mapped[str] = mapped_column(ForeignKey("corpora.id"), index=True)
     owner_id: Mapped[str] = mapped_column(String(100), index=True)
     manifest: Mapped[list] = mapped_column(JSON)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128))
+    request_sha256: Mapped[str | None] = mapped_column(String(64))
 
 
 class QuestionRun(Identity, Base):
@@ -261,6 +294,42 @@ class AcceptedAnswerExperience(Identity, Base):
     reviewer_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
     answer_sha256: Mapped[str] = mapped_column(String(64))
     question: Mapped[str] = mapped_column(Text)
+
+
+class AnswerImpactReview(Identity, Base):
+    """Reviewer decision on a published answer whose bound document version changed.
+
+    Impact detection is computed from the snapshot manifest on read, so this row
+    only stores what a reviewer actually decided and the state they decided on.
+    """
+    __tablename__ = "answer_impact_reviews"
+    __table_args__ = (UniqueConstraint("answer_id", "paper_id"),)
+    corpus_id: Mapped[str] = mapped_column(ForeignKey("corpora.id", ondelete="CASCADE"), index=True)
+    answer_id: Mapped[str] = mapped_column(ForeignKey("answer_revisions.id", ondelete="CASCADE"), index=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("question_runs.id", ondelete="CASCADE"), index=True)
+    paper_id: Mapped[str] = mapped_column(ForeignKey("papers.id", ondelete="CASCADE"), index=True)
+    snapshot_version_id: Mapped[str] = mapped_column(String(40))
+    snapshot_sha256: Mapped[str] = mapped_column(String(64))
+    detected_version_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    detected_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reason: Mapped[str] = mapped_column(String(32))
+    # Hash of the impact the reviewer saw; a stale decision is rejected.
+    impact_sha256: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(24), default="pending")
+    reviewer_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Revision launched from this review: the new run is bound to the CURRENT
+    # document version, so it cannot reuse the original run's parent link.
+    # (revision_run_id, revision_impact_sha256) together make relaunch idempotent
+    # per reviewed state; a new version changes the hash and starts a new run.
+    revision_run_id: Mapped[str | None] = mapped_column(
+        ForeignKey("question_runs.id"), nullable=True, index=True)
+    revision_initiator_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    revision_impact_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    revision_snapshot_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    revision_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
 
 
 class CodeRepairTask(Identity, Base):

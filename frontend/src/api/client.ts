@@ -1,11 +1,48 @@
-import type { Corpus, PaperVersion, Run, Snapshot, RunEvent, User, Member, Role, Trace, HistoryItem, Health, CodeRepairTask, CodeRepairReview, RepairExperience } from '../types/index'
+import type { Corpus, PaperVersion, Run, Snapshot, RunEvent, User, Member, Role, Trace, HistoryItem, Health, HealthReady, RetentionPreview, RetentionCleanupResult, CodeRepairTask, CodeRepairReview, RepairExperience, AnswerImpact, AnswerImpactDetail, AnswerImpactReview, ServiceMetrics } from '../types/index'
 
-export class ApiError extends Error {constructor(message: string, public status: number) {super(message)}}
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, {...init, credentials: 'same-origin'})
-  const body = await response.json().catch(() => ({}))
-  if (!response.ok) throw new ApiError(typeof body.detail === 'string' ? body.detail : `请求失败（${response.status}）`, response.status)
+export class ApiError extends Error {
+  status: number
+  constructor(message: string, status: number) {super(message); this.status = status}
+}
+export const MAX_SNAPSHOT_DOCUMENTS = 100
+export function snapshotLimitMessage(count: number) {
+  return count > MAX_SNAPSHOT_DOCUMENTS ? `每次问答最多使用 ${MAX_SNAPSHOT_DOCUMENTS} 份文档，请取消勾选 ${count - MAX_SNAPSHOT_DOCUMENTS} 份。` : ''
+}
+const pendingRequests = new Set<AbortController>()
+export function cancelPendingRequests() {
+  for (const controller of pendingRequests) controller.abort()
+  pendingRequests.clear()
+}
+async function send(url: string, init: RequestInit = {}): Promise<{response: Response; body: unknown}> {
+  const controller = new AbortController(), externalSignal = init.signal
+  const abort = () => controller.abort(externalSignal?.reason)
+  if (externalSignal?.aborted) abort()
+  else externalSignal?.addEventListener('abort', abort, {once: true})
+  pendingRequests.add(controller)
+  try {
+    const response = await fetch(url, {...init, signal: controller.signal, credentials: 'same-origin'})
+    const body = await response.json().catch(() => ({}))
+    controller.signal.throwIfAborted()
+    return {response, body}
+  } finally {
+    pendingRequests.delete(controller)
+    externalSignal?.removeEventListener('abort', abort)
+  }
+}
+function failure(body: unknown, status: number) {
+  const detail = (body as {detail?: unknown})?.detail
+  return new ApiError(typeof detail === 'string' ? detail : `请求失败（${status}）`, status)
+}
+async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
+  const {response, body} = await send(url, init)
+  if (!response.ok) throw failure(body, response.status)
   return body as T
+}
+/** Keyset-paged list: the body stays a plain array, the next cursor travels in a header. */
+async function paged<T>(url: string): Promise<{items: T; next?: string}> {
+  const {response, body} = await send(url)
+  if (!response.ok) throw failure(body, response.status)
+  return {items: body as T, next: response.headers.get('X-Next-Cursor') || undefined}
 }
 const json = (method: string, body?: unknown): RequestInit => ({method, headers: {'Content-Type': 'application/json'}, ...(body === undefined ? {} : {body: JSON.stringify(body)})})
 export const api = {
@@ -14,34 +51,59 @@ export const api = {
   me: () => request<User>('/api/auth/me'),
   logout: () => request('/api/auth/logout', json('POST')),
   health: () => request<Health>('/api/health'),
+  // Readiness may answer 503; the body is the guide, so do not throw on status.
+  healthReady: async () => (await send('/api/health/ready')).body as HealthReady,
   corpora: () => request<Corpus[]>('/api/corpora'),
   createCorpus: (name: string) => request<Corpus>('/api/corpora', json('POST', {name})),
+  renameCorpus: (id: string, name: string) => request<{id: string; name: string}>(`/api/corpora/${id}`, json('PATCH', {name})),
   members: (id: string) => request<Member[]>(`/api/corpora/${id}/members`),
-  addMember: (id: string, username: string, role: Role, password?: string) => request(`/api/corpora/${id}/members`, json('POST', {username, role, ...(password ? {password} : {})})),
+  addMember: (id: string, username: string, role: Role, password?: string) => request<Omit<Member, 'is_owner'>>(`/api/corpora/${id}/members`, json('POST', {username, role, ...(password ? {password} : {})})),
   setRole: (id: string, userId: string, role: Role) => request(`/api/corpora/${id}/members/${userId}`, json('PATCH', {role})),
   removeMember: (id: string, userId: string) => request(`/api/corpora/${id}/members/${userId}`, {method: 'DELETE'}),
-  papers: (id: string, history = false) => request<PaperVersion[]>(`/api/corpora/${id}/papers?include_history=${history}`),
-  upload: (id: string, file: File, fields: {title: string; folder: string; tags: string; paper_id?: string}) => {
+  papers: (id: string, history = false, signal?: AbortSignal) => request<PaperVersion[]>(`/api/corpora/${id}/papers?include_history=${history}`, {signal}),
+  upload: (id: string, file: File, fields: {title: string; folder: string; tags: string; paper_id?: string},
+    key?: string) => {
     const body = new FormData(); body.append('file', file)
     Object.entries(fields).forEach(([key, value]) => {if (value) body.append(key, value)})
-    return request<PaperVersion>(`/api/corpora/${id}/papers`, {method: 'POST', body})
+    const headers = new Headers()
+    if (key !== undefined) headers.set('Idempotency-Key', key)
+    return request<PaperVersion>(`/api/corpora/${id}/papers`, {method: 'POST', body, headers})
   },
-  editDocument: (id: string, title: string, folder: string, tags: string[]) => request(`/api/documents/${id}`, json('PATCH', {title, folder, tags})),
+  editDocument: (id: string, title: string, folder: string, tags: string[]) =>
+    request<{id: string; title: string; folder: string; tags: string[]}>(`/api/documents/${id}`,
+      json('PATCH', {title, folder, tags})),
   deleteDocument: (id: string) => request(`/api/documents/${id}`, {method: 'DELETE'}),
-  retry: (id: string) => request(`/api/paper-versions/${id}/retry`, json('POST')),
-  snapshot: (id: string, versionIds: string[]) => request<Snapshot>(`/api/corpora/${id}/snapshots`, json('POST', {paper_version_ids: versionIds})),
+  retry: (id: string) => request<PaperVersion>(`/api/paper-versions/${id}/retry`, json('POST')),
+  snapshot: async (id: string, versionIds: string[], mode = 'full_agent', key?: string) => {
+    const message = snapshotLimitMessage(versionIds.length)
+    if (message) throw new Error(message)
+    const init = json('POST', {paper_version_ids: versionIds, mode})
+    const headers = new Headers(init.headers)
+    if (key !== undefined) headers.set('Idempotency-Key', key)
+    return request<Snapshot>(`/api/corpora/${id}/snapshots`, {...init, headers})
+  },
   readSnapshot: (id: string) => request<Snapshot>(`/api/snapshots/${id}`),
-  createRun: (id: string, question: string, parent?: string, mode = 'full_agent') => request<Run>('/api/question-runs', {...json('POST', {snapshot_id: id, question, parent_run_id: parent, mode}), headers: {'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID()}}),
+  createRun: (id: string, question: string, key: string, parent?: string, mode = 'full_agent') => request<Run>('/api/question-runs', {...json('POST', {snapshot_id: id, question, parent_run_id: parent, mode}), headers: {'Content-Type': 'application/json', 'Idempotency-Key': key}}),
   run: (id: string, signal?: AbortSignal) => request<Run>(`/api/question-runs/${id}`, {signal}),
-  history: (id: string) => request<HistoryItem[]>(`/api/corpora/${id}/question-runs`),
+  history: (id: string, cursor?: string) => paged<HistoryItem[]>(`/api/corpora/${id}/question-runs?limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
   cancel: (id: string) => request<Run>(`/api/question-runs/${id}/cancel`, json('POST')),
-  replay: (id: string) => request<Run>(`/api/question-runs/${id}/replay`, {method: 'POST', headers: {'Idempotency-Key': crypto.randomUUID()}}),
+  replay: (id: string) => request<Run>(`/api/question-runs/${id}/replay`, {method: 'POST', headers: {'Idempotency-Key': `replay-${id}`}}),
   events: (id: string, after = 0, signal?: AbortSignal) => request<RunEvent[]>(`/api/question-runs/${id}/events?stream=false&after_seq=${after}`, {signal}),
   trace: (id: string) => request<Trace>(`/api/question-runs/${id}/trace`),
   feedback: (id: string, text: string, category: string, key: string) => request<{message: string; clarification?: string}>(`/api/answers/${id}/reviews`, {...json('POST', {text, category}), headers: {'Content-Type': 'application/json', 'Idempotency-Key': key}}),
   reviews: (id: string) => request<Array<{id: string; text: string; category: string; clarification?: string}>>(`/api/answers/${id}/reviews`),
-  answerReviewQueue: (id: string) => request<Array<{run: Run}>>(`/api/corpora/${id}/answer-reviews`),
+  answerReviewQueue: (id: string, cursor?: string) => paged<Array<{run: Run}>>(`/api/corpora/${id}/answer-reviews?limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
+  snapshotCapacity: (id: string, versionIds: string[], mode: string) => request<{applies: boolean; allowed: boolean; chunks?: number; characters?: number; max_chunks?: number; max_characters?: number; over_chunks?: number; over_characters?: number; contributors?: Array<{label: string; chunks: number; characters: number}>; detail?: string}>(`/api/corpora/${id}/snapshot-capacity`, json('POST', {paper_version_ids: versionIds, mode})),
   decideAnswer: (id: string, answer_sha256: string, decision: 'accept' | 'reject', reason?: string) => request<{status: string; decision: string; reason?: string}>(`/api/answers/${id}/approval`, json('POST', {answer_sha256, decision, reason})),
+  serviceMetrics: (corpusId: string, days = 7) => request<ServiceMetrics>(`/api/corpora/${corpusId}/service-metrics?days=${days}`),
+  retentionPreview: (corpusId: string, days = 90) => request<RetentionPreview>(`/api/corpora/${corpusId}/retention-preview?days=${days}`),
+  retentionCleanup: (corpusId: string, days: number, categories: string[], confirm: string) =>
+    request<RetentionCleanupResult>(`/api/corpora/${corpusId}/retention-cleanup`,
+      json('POST', {days, categories, confirm})),
+  answerImpacts: (corpusId: string) => request<AnswerImpact[]>(`/api/corpora/${corpusId}/answer-impacts`),
+  answerImpactDetail: (answerId: string, paperId: string) => request<AnswerImpactDetail>(`/api/answers/${answerId}/impact/${paperId}`),
+  reviewAnswerImpact: (answerId: string, paperId: string, body: {decision: string; impact_sha256: string; note?: string}) => request<AnswerImpactReview>(`/api/answers/${answerId}/impact/${paperId}/review`, json('POST', body)),
+  startImpactRevision: (answerId: string, paperId: string) => request<Run>(`/api/answers/${answerId}/impact/${paperId}/revision`, json('POST', {})),
   codeTasks: () => request<CodeRepairTask[]>('/api/code-repair/tasks'),
   codeReview: (id: string) => request<CodeRepairReview | null>(`/api/code-repair/tasks/${id}/review`),
   createCodeTask: (repository_path: string, base_ref: string, objective: string) => request<CodeRepairTask>('/api/code-repair/tasks', json('POST', {repository_path, base_ref, objective})),

@@ -6,7 +6,15 @@ from importlib.metadata import PackageNotFoundError, version
 from sqlalchemy import select
 
 from app.agents.model_routing import role_rates, route_manifest
-from app.agents.prompts import ANALYST, EVIDENCE_GATE, PLANNER, RERANKER, TOOL_ROUTER, VERIFIER
+from app.agents.prompts import (
+    ANALYST,
+    CONTEXT_GUIDANCE,
+    EVIDENCE_GATE,
+    PLANNER,
+    RERANKER,
+    TOOL_ROUTER,
+    VERIFIER,
+)
 from app.core.config import ROOT
 from app.core.models import ModelCall
 from app.core.schemas import Analysis, EvidenceGate, Plan, Reranking, ToolDecision, Verification
@@ -16,6 +24,7 @@ ROLES = {"Planner": (PLANNER, Plan), "Reranker": (RERANKER, Reranking),
          "Analyst": (ANALYST, Analysis), "Verifier": (VERIFIER, Verification),
          "EvidenceGate": (EVIDENCE_GATE, EvidenceGate), "ToolRouter": (TOOL_ROUTER, ToolDecision)}
 PUBLIC_SETTINGS = (
+    "chat_json_schema_enabled",
     "model", "embedding_model", "chat_api_style", "role_output_token_limits", "embedding_dimensions", "embedding_revision",
     "chunk_strategy", "chunk_size_tokens", "chunk_overlap_tokens", "chunk_semantic_threshold",
     "chunk_semantic_max_units",
@@ -30,8 +39,8 @@ PUBLIC_SETTINGS = (
     "query_rewrite_enabled", "query_builtin_terms_enabled", "query_max_per_subquestion",
     "workflow_mcp_enabled", "project_logs_mcp_enabled",
     "lexical_backend", "lexical_max_chunks", "lexical_max_chars",
-    "retrieval_strategy", "local_reranker_python", "local_reranker_model", "local_reranker_device",
-    "local_reranker_timeout_seconds",
+    "retrieval_strategy", "facet_neighbor_mode", "local_reranker_python", "local_reranker_model", "local_reranker_device",
+    "local_reranker_timeout_seconds", "local_reranker_max_candidates", "local_reranker_seconds_per_pair",
     "max_workflow_tool_calls", "max_external_evidence_chars", "reranker_backend",
     "provider_quota_enabled", "provider_quota_namespace", "provider_quota_rpm", "provider_quota_tpm",
 )
@@ -54,7 +63,7 @@ def provider_identity(settings):
         "chat_base_url", "embedding_base_url", "model", "embedding_model", "chat_api_style",
         "embedding_dimensions", "embedding_revision", "vector_store", "milvus_uri",
         "milvus_db_name", "milvus_collection_prefix", "milvus_index_type", "provider_quota_redis_url")} |
-        {"role_model_routes": route_manifest(settings)})
+        {"role_model_routes": route_manifest(settings), "chat_json_schema_enabled": settings.chat_json_schema_enabled})
 
 
 def code_identity():
@@ -74,20 +83,28 @@ def environment_identity():
     return packages, locks
 
 
-def freeze_execution(settings, snapshot, question, context, memory_context=None, replay_of=None):
+def freeze_execution(settings, snapshot, question, context, memory_context=None, replay_of=None,
+                     conversation_summary="", questions_to_compress=None):
     from app.agents.workflow_tools import scope_identity
     packages, locks = environment_identity()
     code = code_identity()
-    frozen = {"version": "workflow-v5-evidence-gate", **{k: getattr(settings, k) for k in PUBLIC_SETTINGS},
+    prompts = {}
+    for role, (prompt, schema) in ROLES.items():
+        if (settings.retrieval_strategy == "facet_context" and settings.facet_neighbor_mode == "conditional"
+                and role in {"Analyst", "EvidenceGate", "Verifier"}):
+            prompt = f"{prompt}\n{CONTEXT_GUIDANCE}"
+        prompts[role] = {"text": prompt, "sha256": digest(prompt), "schema": schema.model_json_schema()}
+    frozen = {"version": "workflow-v6-rolling-question-history", **{k: getattr(settings, k) for k in PUBLIC_SETTINGS},
               "provider_identity": provider_identity(settings),
               "rag_framework": "llamaindex-vectorstoreindex-v1",
               "credentials": {"chat": "CHAT_API_KEY", "embedding": "EMBEDDING_API_KEY"},
-              "prompts": {role: {"text": prompt, "sha256": digest(prompt),
-                                  "schema": schema.model_json_schema()}
-                          for role, (prompt, schema) in ROLES.items()},
+              "prompts": prompts,
               "application_files": code, "lock_files": locks, "runtime_packages": packages,
               "snapshot_sha256": digest(snapshot.manifest), "question_sha256": digest(question),
-              "previous_questions": context, "memory_context": memory_context or [],
+              "previous_questions": context, "conversation_summary": conversation_summary,
+              "questions_to_compress": questions_to_compress or [],
+              "compress_history": bool(questions_to_compress),
+              "memory_context": memory_context or [],
               "role_model_routes": route_manifest(settings),
               "query_term_rules": [r for r in load_rules(settings, snapshot.corpus_id)
                                    if snapshot.corpus_id in r["corpus_ids"]],

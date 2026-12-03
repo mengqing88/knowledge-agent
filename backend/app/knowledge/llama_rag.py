@@ -82,11 +82,14 @@ class RevisionVectorStore(BasePydanticVectorStore):
     _index: Any = PrivateAttr()
     _store: Any = PrivateAttr()
     _guard: Any = PrivateAttr()
+    _defer_flush: Any = PrivateAttr()
 
-    def __init__(self, db, index, vector_store, guard=None):
+    def __init__(self, db, index, vector_store, guard=None, defer_flush=False):
         super().__init__()
         self._db, self._index, self._store = db, index, vector_store
         self._guard = guard or (lambda: None)
+        # Bulk indexing inserts in batches and seals the segment once at the end.
+        self._defer_flush = defer_flush
 
     @property
     def client(self):
@@ -101,7 +104,10 @@ class RevisionVectorStore(BasePydanticVectorStore):
                for node in nodes):
             raise ProviderError("LlamaIndex 写入片段不属于当前索引", "vector_store_config")
         rows = [{"chunk_id": node.node_id, "embedding": node.get_embedding()} for node in nodes]
-        self._store.insert(self._index.vector_collection, rows)
+        if self._defer_flush:
+            self._store.insert(self._index.vector_collection, rows, flush=False)
+        else:
+            self._store.insert(self._index.vector_collection, rows)
         ids = [row["chunk_id"] for row in rows]
         self._store.verify_ids(self._index.vector_collection, ids)
         return ids
@@ -141,13 +147,20 @@ def embed_chunks(chunks, provider, model_name, guard=None):
         [chunk["text"] for chunk in chunks])
 
 
-def vector_index(db, index, store, provider, *, nodes=None, guard=None):
-    adapter = RevisionVectorStore(db, index, store, guard)
+def vector_index(db, index, store, provider, *, nodes=None, guard=None, defer_flush=False,
+                 insert_batch_size=128):
+    adapter = RevisionVectorStore(db, index, store, guard, defer_flush=defer_flush)
     return VectorStoreIndex(
         nodes=nodes or [], storage_context=StorageContext.from_defaults(vector_store=adapter),
         embed_model=ProviderEmbedding(provider, index.embedding_model, index.embedding_dimensions, guard),
-        insert_batch_size=128, callback_manager=CallbackManager([]), transformations=[KeepSourceChunks()],
+        insert_batch_size=insert_batch_size, callback_manager=CallbackManager([]),
+        transformations=[KeepSourceChunks()],
     )
+
+
+# Rows per upsert when a store can share one flush. 512 halves the round trips of
+# the previous 128 without building an oversized request for a 40 MiB document.
+BULK_INSERT_BATCH = 512
 
 
 def index_chunks(db, index, chunks, vectors, store, provider, guard=None):
@@ -155,7 +168,15 @@ def index_chunks(db, index, chunks, vectors, store, provider, guard=None):
         raise ProviderError("索引片段与向量条数不匹配", "vector_dimension")
     store.ensure_collection(index.vector_collection, index.embedding_dimensions)
     nodes = [chunk_node(chunk, vector) for chunk, vector in zip(chunks, vectors)]
-    return vector_index(db, index, store, provider, nodes=nodes, guard=guard)
+    # Milvus only: batch upserts, seal once, then verify every id before publishing.
+    shared_flush = getattr(store, "flush", None) is not None
+    index_obj = vector_index(db, index, store, provider, nodes=nodes, guard=guard,
+                             defer_flush=shared_flush,
+                             insert_batch_size=BULK_INSERT_BATCH if shared_flush else 128)
+    if shared_flush:
+        store.flush(index.vector_collection)
+        store.verify_ids(index.vector_collection, [node.node_id for node in nodes])
+    return index_obj
 
 
 def retrieve_revision(db, index, store, provider, query, *, embedding=None, limit=30):

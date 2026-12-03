@@ -29,13 +29,17 @@ def require_role(db, corpus_id, user_id, minimum="reader"):
 
 def check_snapshot_access(db, snapshot, user_id, *, current=False):
     require_role(db, snapshot.corpus_id, user_id)
-    if current:
-        for item in snapshot.manifest:
-            version = db.get(PaperVersion, item["paper_version_id"])
-            paper = db.get(Paper, version.paper_id) if version else None
-            if (not paper or paper.corpus_id != snapshot.corpus_id or paper.deleted or
-                    not version.is_active or version.status != "ready"):
-                raise DomainError("快照包含已停用或删除的版本，请选择当前文档开始新问题", 409)
+    if not current or not snapshot.manifest:
+        return
+    version_ids = {item["paper_version_id"] for item in snapshot.manifest}
+    available_ids = set(db.scalars(
+        select(PaperVersion.id)
+        .join(Paper, Paper.id == PaperVersion.paper_id)
+        .where(PaperVersion.id.in_(version_ids), Paper.corpus_id == snapshot.corpus_id,
+               Paper.deleted.is_(False), PaperVersion.is_active.is_(True), PaperVersion.status == "ready")
+    ))
+    if version_ids != available_ids:
+        raise DomainError("快照包含已停用或删除的版本，请选择当前文档开始新问题", 409)
 
 
 def lock_snapshot_publication(db, snapshot, owner_id, reviewer_id=None):

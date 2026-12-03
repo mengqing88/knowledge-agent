@@ -1,12 +1,21 @@
+from datetime import timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, Request, Response
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.access import require_role
-from app.core.auth import CurrentUser, create_session, hash_password, token_hash, verify_password
+from app.core.auth import (
+    CurrentUser,
+    LoginThrottle,
+    client_host,
+    create_session,
+    hash_password,
+    token_hash,
+    verify_password,
+)
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.errors import DomainError
@@ -15,24 +24,34 @@ from app.core.models import (
     Corpus,
     LoginSession,
     Membership,
+    ModelCall,
     Paper,
+    PaperVersion,
     QuestionRun,
+    RunEvent,
     Snapshot,
     User,
+    now,
 )
 from app.core.schemas import (
     CorpusCreate,
     DocumentUpdate,
     Login,
     MemberCreate,
+    MemberDisable,
+    MemberPassword,
     Register,
+    RetentionCleanup,
     RoleUpdate,
     RunCreate,
 )
+from app.jobs.metrics import service_metrics
 from app.jobs.services import TERMINAL, create_run, emit, owned, run_data
+from app.knowledge import retention as retention_module
 
 router = APIRouter()
 DB = Annotated[Session, Depends(get_db)]
+throttle = LoginThrottle()
 
 
 def user_data(user):
@@ -40,14 +59,28 @@ def user_data(user):
 
 
 @router.post("/api/auth/login")
-def login(body: Login, response: Response, db: DB):
+def login(body: Login, request: Request, response: Response, db: DB):
+    settings = get_settings()
+    host = client_host(request)
+    wait = throttle.blocked_for(body.username, host)
+    if wait:
+        raise DomainError(f"登录失败次数过多，请 {wait} 秒后再试", 429, "login_rate_limited")
     user = db.scalar(select(User).where(User.username == body.username))
     if not user or not verify_password(body.password, user.password_hash):
+        throttle.record_failure(body.username, host)
         raise DomainError("账号或密码错误", 401)
-    hours = get_settings().session_hours
+    if user.disabled:
+        raise DomainError("账号已停用，请联系管理员", 401, "account_disabled")
+    throttle.clear(body.username, host)
+    hours = settings.session_hours
     token = create_session(db, user, hours)
-    response.set_cookie("kb_session", token, httponly=True, samesite="strict", max_age=hours * 3600)
+    set_session_cookie(response, token, hours, settings)
     return user_data(user)
+
+
+def set_session_cookie(response, token, hours, settings):
+    response.set_cookie("kb_session", token, httponly=True, samesite="strict",
+                        secure=settings.session_cookie_secure, max_age=hours * 3600)
 
 
 @router.post("/api/auth/register", status_code=201)
@@ -61,10 +94,10 @@ def register(body: Register, response: Response, db: DB):
     except IntegrityError:
         db.rollback()
         raise DomainError("该账号已存在，请直接登录", 409) from None
-    hours = get_settings().session_hours
+    settings = get_settings()
+    hours = settings.session_hours
     token = create_session(db, user, hours)
-    response.set_cookie("kb_session", token, httponly=True, samesite="strict",
-                        max_age=hours * 3600)
+    set_session_cookie(response, token, hours, settings)
     return user_data(user)
 
 
@@ -169,11 +202,19 @@ def edit_document(paper_id: str, body: DocumentUpdate, db: DB, user: CurrentUser
 
 @router.delete("/api/documents/{paper_id}")
 def delete_document(paper_id: str, db: DB, user: CurrentUser):
-    paper = db.get(Paper, paper_id)
+    paper = db.scalar(select(Paper).where(Paper.id == paper_id).with_for_update())
     if not paper or paper.deleted:
         raise DomainError("文档不存在", 404)
     require_role(db, paper.corpus_id, user.id, "editor")
     paper.deleted = True
+    db.execute(update(PaperVersion).where(
+        PaperVersion.paper_id == paper_id,
+        PaperVersion.status.in_(("uploaded", "parsing", "indexing")),
+    ).values(
+        status="cancelled",
+        error="文档已移出知识库，入库任务已停止",
+        lease_until=None,
+    ))
     db.commit()
     return {"message": "文档已移出知识库，停止新检索；历史引用仍保留"}
 
@@ -195,3 +236,121 @@ def replay(run_id: str, db: DB, user: CurrentUser,
                                    mode=previous.mode, parent_run_id=previous.parent_run_id),
                      idempotency_key, user.id, get_settings(), replay_of=run_id)
     return run_data(db, run, user.id)
+
+
+def member_in_corpus(db, corpus_id, user_id):
+    membership = db.scalar(select(Membership).where(
+        Membership.corpus_id == corpus_id, Membership.user_id == user_id))
+    if not membership:
+        raise DomainError("该账号不是本知识库成员", 404)
+    return membership
+
+
+@router.post("/api/corpora/{corpus_id}/members/{user_id}/disable")
+def set_member_disabled(corpus_id: str, user_id: str, body: MemberDisable, user: CurrentUser, db: DB):
+    """Account-level disable. Sessions are revoked; historical records are kept."""
+    require_role(db, corpus_id, user.id, "admin")
+    target = db.get(User, user_id)
+    if not target:
+        raise DomainError("账号不存在", 404)
+    corpus = db.get(Corpus, corpus_id)
+    if target.id == corpus.owner_id:
+        raise DomainError("不能停用知识库创建者，请先转移归属", 409, "owner_protected")
+    if body.disabled and not body.confirm_all_corpora:
+        raise DomainError("停用是账号级操作，该账号在所有知识库都会失去访问；请确认后重试",
+                          409, "confirm_required")
+    member_in_corpus(db, corpus_id, user_id)
+    target.disabled = body.disabled
+    if body.disabled:
+        db.execute(delete(LoginSession).where(LoginSession.user_id == target.id))
+    db.commit()
+    return {"id": target.id, "username": target.username, "disabled": target.disabled,
+            "sessions_revoked": bool(body.disabled)}
+
+
+@router.post("/api/corpora/{corpus_id}/members/{user_id}/password")
+def reset_member_password(corpus_id: str, user_id: str, body: MemberPassword, user: CurrentUser, db: DB):
+    """Admin sets a new password; every existing session of that account is revoked."""
+    require_role(db, corpus_id, user.id, "admin")
+    member_in_corpus(db, corpus_id, user_id)
+    target = db.get(User, user_id)
+    if not target:
+        raise DomainError("账号不存在", 404)
+    target.password_hash = hash_password(body.password)
+    db.execute(delete(LoginSession).where(LoginSession.user_id == target.id))
+    db.commit()
+    return {"id": target.id, "username": target.username, "sessions_revoked": True}
+
+
+TERMINAL_RUN_STATES = ("completed", "failed", "cancelled", "rejected")
+
+
+@router.get("/api/corpora/{corpus_id}/retention-preview")
+def retention_preview(corpus_id: str, user: CurrentUser, db: DB, days: int = Query(90, ge=1, le=3650)):
+    """Read-only: what a cleanup run would touch. Nothing is deleted here.
+
+    Account-level artefacts (expired login sessions) are not corpus scoped and are
+    deliberately left out until there is a platform administrator role.
+    """
+    require_role(db, corpus_id, user.id, "admin")
+    cutoff = now() - timedelta(days=days)
+    corpus_runs = select(QuestionRun.id).join(Snapshot).where(Snapshot.corpus_id == corpus_id)
+    old_runs = select(QuestionRun.id).where(
+        QuestionRun.id.in_(corpus_runs), QuestionRun.status.in_(TERMINAL_RUN_STATES),
+        QuestionRun.created_at < cutoff)
+    old_run_ids = list(db.scalars(old_runs))
+    run_count = len(old_run_ids)
+    event_count = db.scalar(select(func.count()).select_from(RunEvent).where(
+        RunEvent.run_id.in_(old_run_ids))) if old_run_ids else 0
+    call_count = db.scalar(select(func.count()).select_from(ModelCall).where(
+        ModelCall.run_id.in_(old_run_ids))) if old_run_ids else 0
+    oldest_run = db.scalar(select(func.min(QuestionRun.created_at)).where(
+        QuestionRun.id.in_(old_run_ids))) if old_run_ids else None
+    superseded = db.execute(select(func.count(PaperVersion.id), func.coalesce(func.sum(PaperVersion.byte_size), 0)).join(
+        Paper).where(Paper.corpus_id == corpus_id, PaperVersion.is_active.is_(False),
+                     PaperVersion.status == "ready", PaperVersion.created_at < cutoff)).one()
+    oldest_version = db.scalar(select(func.min(PaperVersion.created_at)).join(Paper).where(
+        Paper.corpus_id == corpus_id, PaperVersion.is_active.is_(False),
+        PaperVersion.status == "ready"))
+    return {
+        "days": days, "cutoff": cutoff.isoformat(), "read_only": True,
+        "categories": {
+            "question_runs": {"count": run_count,
+                              "oldest": oldest_run.isoformat() if oldest_run else None},
+            "run_events": {"count": event_count},
+            "model_calls": {"count": call_count},
+            "superseded_versions": {"count": superseded[0], "bytes": int(superseded[1]),
+                                    "oldest": oldest_version.isoformat() if oldest_version else None},
+        },
+        "out_of_scope": ["过期的登录会话（账号级，需平台管理员）", "Milvus 中无索引引用的集合",
+                         "tmp 下的重排运行目录"],
+        "note": "本接口只统计，不删除任何记录；删除入口需要单独确认与备份。",
+    }
+
+
+@router.post("/api/corpora/{corpus_id}/retention-cleanup")
+def retention_cleanup(corpus_id: str, body: RetentionCleanup, user: CurrentUser, db: DB):
+    """Delete only diagnostic rows of old terminal runs, after writing a backup.
+
+    Runs, answers, evidence, snapshots and document versions stay untouched so a
+    historical answer can still be re-checked. The caller must type the confirm
+    phrase; the backup path and SHA-256 are returned for the audit trail.
+    """
+    require_role(db, corpus_id, user.id, "admin")
+    try:
+        result = retention_module.cleanup_diagnostics(
+            db, corpus_id, body.days, body.categories, user.id)
+    except ValueError as exc:
+        raise DomainError(str(exc)) from exc
+    db.commit()
+    return result
+
+
+@router.get("/api/corpora/{corpus_id}/service-metrics")
+def corpus_service_metrics(corpus_id: str, user: CurrentUser, db: DB, days: int = Query(7, ge=1, le=90)):
+    """Fixed-window service metrics. Every figure names its source and coverage.
+
+    Admin only: these counts describe other members' runs as well as the caller's.
+    """
+    require_role(db, corpus_id, user.id, "admin")
+    return service_metrics(db, corpus_id, now() - timedelta(days=days))

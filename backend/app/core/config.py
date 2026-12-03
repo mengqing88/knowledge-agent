@@ -3,7 +3,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, StrictInt, model_validator
+from pydantic import Field, StrictInt, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.agents.model_routing import ROLES, ModelRoute
@@ -16,20 +16,28 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+psycopg://paperqa:paperqa@localhost:55432/paperqa"
     storage_dir: Path = ROOT / "data" / "pdfs"
+    retention_backup_dir: Path = ROOT / "data" / "retention-backups"
     local_user_id: str = "local-user"
     chat_api_key: str = ""
     chat_base_url: str = ""
     model: str = ""
     chat_api_style: str = "responses"
+    chat_json_schema_enabled: bool = False
     role_model_routes: dict[str, ModelRoute] = Field(default_factory=dict)
     role_output_token_limits: dict[str, StrictInt] = Field(default_factory=dict)
     reranker_backend: Literal["llm", "rerank_api"] = "llm"
     retrieval_strategy: Literal["legacy", "facet_context"] = "facet_context"
+    facet_neighbor_mode: Literal["whole", "conditional"] = "whole"
     local_reranker_python: str = str(ROOT / "tmp" / "rag-reranker-env" /
                                      ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
     local_reranker_model: str = str(ROOT / "tmp" / "rag-models" / "bge-reranker-v2-m3")
     local_reranker_device: Literal["auto", "cpu", "cuda"] = "auto"
     local_reranker_timeout_seconds: int = Field(120, ge=5, le=600)
+    # Candidates kept for the local reranker, and the per-pair cost used to fit
+    # them into the remaining time budget. Measured on CPU with 1,024-token
+    # chunks: 3.5 s per pair, so 24 candidates lands near 84 seconds.
+    local_reranker_max_candidates: int = Field(24, ge=4, le=300)
+    local_reranker_seconds_per_pair: float = Field(3.5, gt=0, le=10)
     query_rewrite_enabled: bool = True
     query_builtin_terms_enabled: bool = True
     query_terms_file: Path | None = None
@@ -90,6 +98,9 @@ class Settings(BaseSettings):
     max_running_jobs: int = Field(2, ge=1, le=32)
     max_job_attempts: int = Field(3, ge=1, le=10)
     max_ingest_seconds: int = Field(600, ge=15, le=3600)
+    # Minimum seconds between database status probes inside pure compute loops.
+    # 0 restores a check on every call (the pre-2026-11-28 behaviour).
+    guard_probe_seconds: float = Field(1.0, ge=0, le=30)
     worker_lease_seconds: int = Field(90, ge=30)
     answer_review_required: bool = True
     evidence_gate_enabled: bool = True
@@ -99,10 +110,21 @@ class Settings(BaseSettings):
     task_backend: str = "celery"
     celery_broker_url: str = "redis://127.0.0.1:56379/0"
     session_hours: int = Field(24, ge=1, le=168)
+    # Trial deployments sit behind HTTPS; local development keeps the plain cookie.
+    session_cookie_secure: bool = False
+    login_max_failures: int = Field(5, ge=1, le=100)
+    login_failure_window_seconds: int = Field(300, ge=10, le=86400)
     mcp_enabled: bool = False
     mcp_writes_enabled: bool = False
     mcp_approval_ttl_seconds: int = Field(900, ge=30, le=86400)
     mcp_servers_file: Path | None = None
+
+    @field_validator("query_terms_file", "code_repository_root", "mcp_servers_file", mode="before")
+    @classmethod
+    def unset_blank_optional_path(cls, value):
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @model_validator(mode="after")
     def validate_chunk_overlap(self):

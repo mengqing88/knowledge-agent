@@ -1,8 +1,67 @@
-# knowledge-agent · 团队知识库智能问答
+# 团队知识库 · 有出处的团队答案
 
-在本机运行的团队知识库：上传资料、按权限检索、生成带原文引用的答案，经核验与审核后发布，保留运行进度、追问和审阅记录。
+仓库代号 `knowledge-agent`。给团队制度维护者用的本机知识库：上传制度与规范，提问时按权限检索并给出带原文引用的答案，经人工审核后发布；制度改版后，找出受影响的既有答案，逐条对照原文决定是否重写。
 
-[快速开始](docs/guides/启动与日常使用.md) · [文档导航](docs/README.md) · [架构](docs/architecture/architecture.md) · [评测](evaluation/README.md) · [当前待办](TODO.md)
+## 试用路径
+
+首版提供 Windows 本机演示。可以使用 Git 克隆，也可以从 GitHub 选择 **Code → Download ZIP** 后解压。准备 Python 3.11–3.13、uv 和 Node.js 22，在 PowerShell 中进入含 `README.md` 的项目目录。
+
+```powershell
+uv sync --frozen
+npm.cmd --prefix frontend ci
+npm.cmd --prefix frontend run build
+if (-not (Test-Path -LiteralPath '.env')) { Copy-Item -LiteralPath '.env.example' -Destination '.env' }
+```
+
+在本机 `.env` 中填写聊天服务的 `CHAT_BASE_URL`、`CHAT_API_KEY`、`MODEL`，以及向量服务的 `EMBEDDING_BASE_URL`、`EMBEDDING_API_KEY`、`EMBEDDING_MODEL`。聊天接口按服务选择 `CHAT_API_STYLE=responses` 或 `CHAT_API_STYLE=chat_completions`。两项服务都可使用兼容的本机接口。
+
+使用本机 Ollama 时，先安装并启动 Ollama，再下载两个模型。
+
+```powershell
+ollama pull qwen3:4b
+ollama pull qwen3-embedding:0.6b
+```
+
+然后在 `.env` 中填入以下配置。两个 Key 是本机接口的占位值。
+
+```dotenv
+CHAT_BASE_URL=http://127.0.0.1:11434/v1
+CHAT_API_KEY=ollama
+CHAT_API_STYLE=chat_completions
+CHAT_JSON_SCHEMA_ENABLED=true
+MODEL=qwen3:4b
+MODEL_TIMEOUT_SECONDS=120
+EMBEDDING_BASE_URL=http://127.0.0.1:11434/v1
+EMBEDDING_API_KEY=ollama
+EMBEDDING_MODEL=qwen3-embedding:0.6b
+EMBEDDING_DIMENSIONS=1024
+```
+
+```powershell
+$env:ANSWER_REVIEW_REQUIRED = 'true'
+$env:PROVIDER_QUOTA_ENABLED = 'false'
+$env:MCP_ENABLED = 'false'
+.\scripts\start.ps1 -Demo -RuntimeDir 'data/readme-demo' -Port 18082
+'差旅报销申请须由直属主管批准。' | Set-Content -LiteralPath 'data/readme-demo/示例制度.txt' -Encoding utf8
+```
+
+以上环境变量用于当前 PowerShell 的演示服务。演示使用 SQLite 和 Celery 的 SQLite broker，聊天和向量仍由所配服务提供。
+
+1. 打开 `http://127.0.0.1:18082/`，用 `data/readme-demo/admin-login.txt` 中的账号登录并创建知识库。
+2. 上传 `data/readme-demo/示例制度.txt`，等资料变为「可用」。在「成员」里新建一位阅读者，密码至少 8 位。
+3. 在另一个浏览器窗口使用阅读者账号登录。同一浏览器可用隐私窗口。勾选示例文件，选择「单轮 RAG（对照）」，提问「差旅报销申请需要谁批准？」
+4. 在管理员窗口打开「待审核答案」，检查是否回答「直属主管批准」以及引用是否支持结论，再点击「通过并发布」。在阅读者窗口刷新，打开这条问答的「原文支持」，可核对摘录并下载原文。
+
+演示结束后用同一目录停止服务。
+
+```powershell
+.\scripts\stop.ps1 -RuntimeDir 'data/readme-demo'
+```
+
+### 功能与边界
+
+- **能做**：PDF、DOCX、Markdown、TXT、CSV/TSV、JSON/JSONL、HTML/HTM、XLSX 按版本入库；向量与全文混合检索、重排、逐条论点与原文引用；按知识库分级权限；答案默认人工审核后发布；追问、运行进度、审阅记录。
+- **不做**：扫描件 OCR、无边框 PDF 表格恢复、全网搜索、综述写作、公网多租户部署。
 
 ## 功能与流程
 
@@ -20,7 +79,7 @@
 后端：Python、FastAPI、SQLAlchemy/Alembic、LangGraph、LlamaIndex。
 存储与调度：PostgreSQL、Milvus、Redis、Celery。前端：Vue 3、TypeScript、Vite。
 
-## 本机启动
+## 本机完整环境
 
 需要 Python 3.11–3.13、uv、Node.js、Docker Desktop（Linux containers）。新环境根据 `.env.example` 配置本机 `.env`；已有配置保留。
 
@@ -28,8 +87,11 @@
 uv sync --frozen
 npm.cmd --prefix frontend ci
 npm.cmd --prefix frontend run build
+.venv\Scripts\python.exe -X utf8 scripts\manage.py preflight
 scripts\start.ps1
 ```
+
+**首次使用先跑 `preflight`**：它只做本地探测——检查 `.env`、模型名、数据库连通、Milvus/Redis 端口、本地 BGE 文件、存储目录可写、任务后端取值，**不调用任何收费模型**。每一项失败都会给下一步动作，例如「启动 PostgreSQL（docker compose up -d db）后执行 migrate」。全部必需项通过再启动；标为 `warn` 的可选项（本地重排、未填 Key）不阻塞启动，只是对应能力不可用。
 
 打开 [http://127.0.0.1:8000/](http://127.0.0.1:8000/)。使用 `data/admin-login.txt` 中的本机初始化账号，或在页面注册新账号，再创建知识库、上传材料并提问。停止：
 
@@ -37,35 +99,30 @@ scripts\start.ps1
 scripts\stop.ps1
 ```
 
-新建完整 Agent 问答默认使用三路宽召回、本地 BGE 和子问句原文邻块选择。首次克隆还需准备独立的 BGE 环境与约 2.3 GB 模型，步骤及 `RETRIEVAL_STRATEGY=legacy` 回退方式见[检索配置](docs/guides/开发与运维.md#本地-bge-检索)。环境缺失会明确报错，不自动下载或改用收费重排。
+完整 Agent 问答默认使用三路召回、本地 BGE 和子问句原文邻块选择。首次使用默认策略时，从仓库根目录准备独立的 CPU 推理环境和约 2.3 GB 模型。
 
-只启动 API 不会处理入库/问答任务。启动脚本同时管理 API、Celery worker 和 beat；详细步骤、前端开发和隔离运行见[使用手册](docs/guides/启动与日常使用.md)与[开发运维](docs/guides/开发与运维.md)。
+```powershell
+uv venv --python 3.11 tmp/rag-reranker-env
+uv pip install --python tmp/rag-reranker-env/Scripts/python.exe -r evaluation/requirements-reranker.txt --extra-index-url https://download.pytorch.org/whl/cpu
+.venv\Scripts\python.exe scripts/models/download_reranker.py
+```
+
+可以通过 `LOCAL_RERANKER_PYTHON`、`LOCAL_RERANKER_MODEL` 和 `LOCAL_RERANKER_DEVICE` 指向已有推理资源。使用 `RETRIEVAL_STRATEGY=legacy` 可切换到旧检索流程，改完后重启服务。启动脚本同时管理 API、Celery worker 和 beat。
 
 ## 目录
 
 | 路径 | 内容 |
 | --- | --- |
-| [backend/](backend/README.md) | API、配置/数据模型、知识检索、Agent、模型工具、任务、代码修复及测试 |
-| [frontend/](frontend/README.md) | 组件、API 客户端、运行逻辑、类型和样式 |
-| [scripts/](scripts/README.md) | 启停、维护、评测、实验、冒烟、隔离验收、模型与教学工具 |
-| [docs/](docs/README.md) | 操作指南、架构、验证记录、历史资料和配置示例 |
-| [evaluation/](evaluation/README.md) | 评测代码、冻结资料、原始结果及人工评审入口 |
-| `fixtures/` | 明确标记为虚构的教学与控制测试材料 |
+| `backend/` | API、配置、数据库迁移、知识检索、问答和后台任务 |
+| `frontend/` | 组件、API 客户端、运行逻辑、类型和样式 |
+| `scripts/` | 启停、迁移、依赖检查和本地模型准备 |
 | `deploy/`、`docker/` | 依赖与隔离验收配置、代码修复沙箱镜像 |
 
-本机 `.env`、`data/`、`tmp/`、模型、依赖和构建缓存不提交到 GitHub。评审包仍在原来的 `tmp/independent-review-20261115/`，详见[本地工作区](docs/guides/本地工作区.md)。
-
-## 验证与边界
+## 检查启动状态
 
 ```powershell
-.venv\Scripts\python.exe -m pytest -q
-.venv\Scripts\ruff.exe check backend evaluation scripts fixtures
-npm.cmd --prefix frontend test
-npm.cmd --prefix frontend run build
+Invoke-RestMethod http://127.0.0.1:8000/api/health/live
+Invoke-RestMethod http://127.0.0.1:8000/api/health/ready
 ```
 
-已有隔离存储/队列及指定页面流程的实测记录；两组在线实验各 12 题，包含失败，Agent 判分与真人判分分开。BGE 已完成冻结候选离线排序对照。真人评分、角色路由/在线专用重排独立效果等仍见 [TODO](TODO.md)，不把测试数或小样本结果当业务准确率。
-
-当前面向本机团队演示；扫描件 OCR、无边框 PDF 表格恢复、全网搜索及公网多租户部署不在范围。取消不能撤回已发送的模型请求，任务恢复可能再次计费。完整边界见[范围说明](docs/architecture/scope.md)。
-
-开发协作约定和累计讲解见[项目共享说明](项目共享说明.md)；[简历 Agent 档案](项目档案_供简历Agent使用.md)保留原文，历史路径通过[迁移表](docs/records/2026-11/项目目录整理_2026-11-15.md)查找。
+演示服务使用端口 `18082`。入库或问答一直排队时，检查所用运行目录中的 `celery-error.log`、`beat-error.log` 和 `api-error.log`。完整环境使用 `data/`，按上方步骤启动的演示使用 `data/readme-demo/`。

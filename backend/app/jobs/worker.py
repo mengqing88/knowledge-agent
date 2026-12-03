@@ -3,6 +3,7 @@ import logging
 import threading
 import time
 from contextlib import nullcontext
+from datetime import datetime, timezone
 
 from langgraph.checkpoint.postgres import PostgresSaver
 from sqlalchemy import select
@@ -11,17 +12,78 @@ from app.agents.workflow import Workflow, initial_state
 from app.core.config import get_settings
 from app.core.db import Session
 from app.core.errors import BudgetExhausted, DomainError, InterruptedRun, ProviderError
-from app.core.models import Paper, PaperVersion, QuestionRun
+from app.core.models import IngestionTiming, Paper, PaperVersion, QuestionRun, uid
 from app.core.security import redact
 from app.integrations.providers import ModelProvider
 from app.jobs.services import check_attempt, claim_job, emit, heartbeat
-from app.knowledge.ingestion import ingest_version
+from app.knowledge.ingestion import ingest_version, ingestion_queue_seconds
 
 log = logging.getLogger("paperqa.worker")
+
+# What each exhausted budget means to the person reading the failed run.
+BUDGET_MESSAGES = {
+    "ingestion_time": "文档入库达到运行时间上限",
+    "time": "问答达到运行时间上限，已停止；已获得的原文不会发布",
+    "model_calls": "已达到单次问答的模型调用次数上限",
+    "request_input_tokens": "单次请求输入超过 token 上限",
+    "tokens": "已达到单次问答的 token 预算上限",
+    "cost": "已达到单次问答的费用上限",
+    "retrieval_rounds": "已达到检索轮次上限",
+}
+
+
+def budget_message(exc):
+    return BUDGET_MESSAGES.get(getattr(exc, "category", ""), "已达成本次任务的预算上限")
+
+
+class JobGuard:
+    """Cancellation and lease probe called from parsing, chunking and retrieval loops.
+
+    The deadline check is free on every call. The database status probe is
+    throttled to ``probe_seconds`` because parsing calls the guard for every line
+    and chunking for every block; ``immediate=True`` re-checks right away and is
+    used before publishing, before external calls and after pure compute phases.
+    Publication also re-verifies the row under a lock, so a slow probe cannot
+    publish a cancelled or superseded version.
+    """
+
+    def __init__(self, sessions, kind, object_id, attempt, probe_seconds):
+        self.sessions = sessions
+        self.kind = kind
+        self.object_id = object_id
+        self.attempt = attempt
+        self.probe_seconds = probe_seconds
+        self.deadline = None
+        self.probes = 0
+        self._next_probe = 0.0
+
+    def __call__(self, immediate=False):
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise BudgetExhausted("time" if self.kind == "run" else "ingestion_time")
+        now = time.monotonic()
+        if not immediate and self.probe_seconds and now < self._next_probe:
+            return
+        self._next_probe = now + self.probe_seconds
+        self.probes += 1
+        with self.sessions() as db:
+            if self.kind == "run":
+                check_attempt(db, self.object_id, self.attempt)
+            else:
+                version = db.get(PaperVersion, self.object_id)
+                paper = db.get(Paper, version.paper_id) if version else None
+                if (not version or version.attempt != self.attempt or
+                        version.status not in ("parsing", "indexing") or not paper or paper.deleted):
+                    raise InterruptedRun()
+
+    def immediate(self):
+        """Probe now, ignoring the throttle; used before publishing and external calls."""
+        return self(immediate=True)
 
 
 def process_job(sessions, settings, provider, job, checkpointer=None):
     kind, object_id, attempt = job
+    started_at = datetime.now(timezone.utc)
+    started = time.monotonic()
     stopped = threading.Event()
 
     def keep_alive():
@@ -33,20 +95,7 @@ def process_job(sessions, settings, provider, job, checkpointer=None):
 
     keeper = threading.Thread(target=keep_alive, daemon=True)
     keeper.start()
-    deadline = None
-
-    def guard():
-        if deadline is not None and time.monotonic() >= deadline:
-            raise BudgetExhausted("time" if kind == "run" else "ingestion_time")
-        with sessions() as db:
-            if kind == "run":
-                check_attempt(db, object_id, attempt)
-            else:
-                version = db.get(PaperVersion, object_id)
-                paper = db.get(Paper, version.paper_id) if version else None
-                if (not version or version.attempt != attempt or
-                        version.status not in ("parsing", "indexing") or not paper or paper.deleted):
-                    raise InterruptedRun()
+    guard = JobGuard(sessions, kind, object_id, attempt, settings.guard_probe_seconds)
 
     def observe(payload):
         if kind == "run":
@@ -59,6 +108,7 @@ def process_job(sessions, settings, provider, job, checkpointer=None):
             seconds = (check_attempt(db, object_id, attempt).config["max_run_seconds"]
                        if kind == "run" else settings.max_ingest_seconds)
         deadline = time.monotonic() + seconds
+        guard.deadline = deadline
         context = (provider.execution(deadline, guard, observe)
                    if hasattr(provider, "execution") else nullcontext())
         with context:
@@ -73,9 +123,9 @@ def process_job(sessions, settings, provider, job, checkpointer=None):
         # Cancellation/lease loss is already visible in persistent state.
         pass
     except Exception as exc:
-        message = (str(exc) if isinstance(exc, (DomainError, ProviderError)) else
-                   "文档入库达到运行时间上限" if isinstance(exc, BudgetExhausted) else
-                   "内部执行错误，请检查服务器日志")
+        message = (str(exc) if isinstance(exc, (DomainError, ProviderError))
+                   else budget_message(exc) if isinstance(exc, BudgetExhausted)
+                   else "内部执行错误，请检查服务器日志")
         message = redact(message, settings)
         if not isinstance(exc, (DomainError, ProviderError)):
             # Avoid including provider request/credential data in logs.
@@ -91,6 +141,18 @@ def process_job(sessions, settings, provider, job, checkpointer=None):
                 if kind == "run":
                     emit(db, obj.id, attempt, "failed", {"message": message,
                          "code": getattr(exc, "code", type(exc).__name__), "request_id": obj.id})
+                else:
+                    # Record the failed attempt so a retry does not erase the fact
+                    # that this attempt ran (and how long the queue wait was).
+                    existing = db.scalar(select(IngestionTiming).where(
+                        IngestionTiming.paper_version_id == obj.id, IngestionTiming.attempt == attempt))
+                    if existing is None:
+                        corpus_id = db.scalar(select(Paper.corpus_id).where(Paper.id == obj.paper_id))
+                        if corpus_id:
+                            db.add(IngestionTiming(
+                                id=uid(), paper_version_id=obj.id, corpus_id=corpus_id, attempt=attempt,
+                                status="failed", queue_seconds=ingestion_queue_seconds(obj, started_at),
+                                total_seconds=round(time.monotonic() - started, 3)))
     finally:
         stopped.set()
         keeper.join(timeout=2)

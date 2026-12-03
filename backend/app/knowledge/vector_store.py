@@ -74,13 +74,25 @@ class MilvusVectorStore:
         except Exception as exc:  # pragma: no cover - requires a live Milvus service
             raise ProviderError("Milvus collection 创建失败", "vector_store_write", retryable=True) from exc
 
-    def insert(self, name: str, rows: list[dict[str, Any]]) -> None:
+    def insert(self, name: str, rows: list[dict[str, Any]], *, flush: bool = True) -> None:
+        """Upsert rows; ``flush`` seals the segment and is the expensive part.
+
+        Bulk indexing defers it so many batches share one flush, then verifies
+        every id before publishing.
+        """
         if not rows:
             return
         try:
             result = self.client.upsert(collection_name=name, data=rows, timeout=self.timeout)
             if isinstance(result, dict) and result.get("upsert_count") not in (None, len(rows)):
                 raise ValueError("upsert_count mismatch")
+            if flush:
+                self.client.flush(collection_name=name, timeout=self.timeout)
+        except Exception as exc:  # pragma: no cover - requires a live Milvus service
+            raise ProviderError("Milvus 向量写入失败", "vector_store_write", retryable=True) from exc
+
+    def flush(self, name: str) -> None:
+        try:
             self.client.flush(collection_name=name, timeout=self.timeout)
         except Exception as exc:  # pragma: no cover - requires a live Milvus service
             raise ProviderError("Milvus 向量写入失败", "vector_store_write", retryable=True) from exc
