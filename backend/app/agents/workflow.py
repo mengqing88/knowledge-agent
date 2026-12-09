@@ -46,7 +46,12 @@ from app.core.schemas import Analysis, EvidenceGate, Plan, Reranking, Verificati
 from app.core.security import redact
 from app.jobs.services import check_attempt, emit
 from app.knowledge.evidence import evidence_data, validate_evidence, validate_range
-from app.knowledge.evidence_context import MAX_CONTEXT_RANGE_CHARS, MAX_CONTEXT_RANGES
+from app.knowledge.evidence_context import (
+    MAX_CONTEXT_RANGE_CHARS,
+    MAX_CONTEXT_RANGES,
+    focused_evidence_sources,
+    single_question_clause,
+)
 from app.knowledge.grounding import coverage_issues, numeric_issues, uncovered_questions
 from app.knowledge.ingestion import index_config
 from app.knowledge.query_rewrite import rewrite_queries
@@ -665,20 +670,37 @@ class Workflow:
     def gate_enabled(self, state):
         return state["mode"] == "full_agent" and self.limits.get("evidence_gate_enabled", True)
 
+    def inspect_evidence(self, state, sources):
+        aliases = build_aliases(sources)
+        report = restore_evidence_ids(self.call(state, "EvidenceGate", EVIDENCE_GATE, {
+            "question": state["question"], "plan": state["plan"],
+            "sources": alias_sources(sources, aliases),
+            "executed_queries": state["executed_queries"],
+        }, EvidenceGate).model_dump(), aliases)
+        return validate_readiness(state["plan"], sources, report, state["executed_queries"])
+
     def evidence_gate(self, state):
         self.guard()
-        if not state["sources"]:
+        sources = state["sources"]
+        clause = single_question_clause(state["question"]) if len(state["plan"]["subquestions"]) == 1 else None
+        if clause:
+            retained_ids = {
+                evidence_id
+                for review in state.get("evidence_readiness", {}).get("reviews", [])
+                if review["status"] in {"ready", "partial"}
+                for evidence_id in review["evidence_ids"]
+            }
+            sources = focused_evidence_sources(sources, clause, retained_ids)
+        if not sources:
             report = {"reviews": [{"subquestion_id": q["id"], "status": "missing", "evidence_ids": [],
                       "reason": "当前检索未提供可用原文", "followup_queries": [q["target"][:500]]}
                       for q in state["plan"]["subquestions"]]}
+            readiness = validate_readiness(state["plan"], sources, report, state["executed_queries"])
         else:
-            aliases = build_aliases(state["sources"])
-            report = restore_evidence_ids(self.call(state, "EvidenceGate", EVIDENCE_GATE, {
-                "question": state["question"], "plan": state["plan"],
-                "sources": alias_sources(state["sources"], aliases),
-                "executed_queries": state["executed_queries"],
-            }, EvidenceGate).model_dump(), aliases)
-        readiness = validate_readiness(state["plan"], state["sources"], report, state["executed_queries"])
+            readiness = self.inspect_evidence(state, sources)
+            if (len(sources) < len(state["sources"]) and readiness["blocked_ids"]
+                    and self.budget_available(state, reserve=3)):
+                readiness = self.inspect_evidence(state, state["sources"])
         state["evidence_readiness"] = readiness
         can_retry = (readiness["pending_queries"] and (state["round"] == 1 or not state["no_improvement"]) and
                      state["round"] < self.limits["max_retrieval_rounds"] and self.budget_available(state, reserve=4))

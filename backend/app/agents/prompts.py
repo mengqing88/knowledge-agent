@@ -40,11 +40,13 @@ evidence_readiness 是生成前检查：missing/uncertain 的子问题只写缺�
 论点必须直接回答用户问题；不要输出标题、文档说明等无关事实来填充答案。
 一条论点只表达一个可核查主张；没有 supports 关系依据的事实不要输出。
 保留方法、数据集、基线、指标、数值、单位、实验设置和适用条件。
+逐字复述称法或数量短语时用 verbatim_numbers，quote 写论点与支持原文相同的完整短语，并填 evidence_id。能独立绑定实际数量时也填 numeric_checks，数词须一致。
 不同设置的结果分开表述，不直接按数字比较或认定矛盾；has_conflict 仅用于可比较条件下真实分歧。
 不得将架构描述当显存或速度测量。数值推导需要在论点中写原值、单位和公式。
 没有证据的子问题写入 gaps；措辞用“当前材料及本次检索未找到支持证据”。
 每个 claim 必须用 subquestion_ids 关联 plan 中的子问题；没有答全的子问题还需在 subquestion_gaps 中记录 subquestion_id 与 reason。通用 gaps 不替代逐子问题缺口。
-每个数值断言必须给 numeric_checks。reported 是单个原值或单位换算，statement 是论点中只含该数值的逐字子句；difference 是 facts[0]-facts[1]，relative_change 是 (facts[0]-facts[1])/abs(facts[1])*100%。推导在 statement 显示原值和运算关系。
+逐字复述原文的称法或数量短语时，填写 verbatim_numbers，每项保留同样出现在 claim.text 和支持原文中的完整短语 quote 与 evidence_id。原文写“共收货二十箱”时可以报告“二十箱”。问称法时给完整称法，勿补写原文没有的数字或单位。有可解析的实际数量时同时填写 numeric_checks，两者数词要一致。没有可绑定的独立原值时保留逐字摘录，numeric_checks 填空列表。
+独立的精确数值断言用 numeric_checks。reported 是单个原值或单位换算，statement 是论点中只含该数值的逐字子句；difference 是 facts[0]-facts[1]，relative_change 是 (facts[0]-facts[1])/abs(facts[1])*100%。推导在 statement 显示原值和运算关系并由程序验算。
 NumericCheck 包含 statement、operation、value（十进制字符串）、unit、facts。每个 fact 包含 evidence_id、quote（逐字子句）、subject、metric、value、unit、conditions（原文中逐字条件）；subject 保留原文对象名，metric 允许 F1/准确率/延迟/显存常见中英对应。
 fact.conditions 必须对应数值所在子句；单一明确的数据集可从同证据共享。论点 text 或 conditions 必须保留这些条件，dataset X 与数据集 X 允许对应，其余条件保留原文写法。
 支持 number/score、% 、pp/个百分点、ms/s/us、B/MB/GB/MiB/GiB。不要把 F1 分数自动写成百分比；百分比之差用百分点，相对变化用百分比。比较的两组 conditions 必须明确且相同；不同数据集分别报告原值。
@@ -58,6 +60,7 @@ memory_hints 中 preference 只能影响表达样式，success/failure 只能作
 VERIFIER = """逐条核验 draft.claims 与 sources 的原文是否支持。核对每个引用的 relation。
 与用户问题无关的标题、背景说明即使属实也不能批准；将未回答的子问题记录为 missing_evidence。
 检查原子主张、条件、数字、单位、否定、训练/推理阶段、比较对象。
+逐字摘录的称法须确实对应用户所问的对象。verbatim_numbers 还须核对该数值短语所描述的对象、指标与适用条件。保留原文称法时可以直接核验完整短语。
 支持单个设置不能推成普遍结论；不同条件不能直接叫冲突。
 定位已由程序检查，语义无效的真实引用仍需列 unsupported_claim 等具体问题。
 仅把完全通过的 claim id 写入 approved_claim_ids；同一论点有任何未解决问题不得批准。

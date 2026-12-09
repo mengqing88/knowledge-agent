@@ -156,6 +156,11 @@ class NumericCheck(StrictModel):
     facts: list[NumericFact] = Field(min_length=1, max_length=2)
 
 
+class VerbatimNumber(StrictModel):
+    quote: str = Field(min_length=2, max_length=120)
+    evidence_id: str = Field(min_length=1, max_length=40)
+
+
 class DraftClaim(StrictModel):
     id: str = Field(min_length=1, max_length=40)
     text: str = Field(min_length=1, max_length=2000)
@@ -163,6 +168,7 @@ class DraftClaim(StrictModel):
     evidence: list[EvidenceLink] = Field(min_length=1, max_length=12)
     subquestion_ids: list[str] = Field(default_factory=list, max_length=5)
     numeric_checks: list[NumericCheck] = Field(default_factory=list, max_length=12)
+    verbatim_numbers: list[VerbatimNumber] = Field(default_factory=list, max_length=12)
 
 
 class SubquestionGap(StrictModel):

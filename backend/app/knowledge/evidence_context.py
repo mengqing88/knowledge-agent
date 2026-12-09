@@ -2,8 +2,38 @@ import re
 from collections import defaultdict
 from itertools import chain
 
+from app.knowledge.lexical import LexicalBM25
+
 MAX_CONTEXT_RANGES = 6
 MAX_CONTEXT_RANGE_CHARS = 240
+
+
+FOCUSED_EVIDENCE_LIMIT = 8
+_SINGLE_QUESTION = re.compile(r"谁|什么|多少|几|哪|是否|能否|何人|何时|何处|何地|[?？]$")
+
+
+def single_question_clause(question):
+    """Return a trailing question only when it has one simple comma-delimited setup."""
+    clauses = re.split(r"[，,]", question)
+    if len(clauses) != 2 or not _SINGLE_QUESTION.search(clauses[-1]):
+        return None
+    return clauses[-1].strip()
+
+
+def focused_evidence_sources(sources, clause, retained_ids=()):
+    """Select relevant gate evidence and preserve ready citations on follow-up rounds."""
+    if len(sources) <= FOCUSED_EVIDENCE_LIMIT:
+        return sources
+    primary = {index: source["quote"] for index, source in enumerate(sources)
+               if not source.get("context_for")}
+    ranked = LexicalBM25(primary).search(clause, limit=FOCUSED_EVIDENCE_LIMIT)
+    if not ranked:
+        return sources
+    selected = {sources[index]["id"] for index in ranked} | set(retained_ids)
+    selected.update(source["context_for"] for source in sources
+                    if source["id"] in selected and source.get("context_for"))
+    return [source for source in sources
+            if source["id"] in selected or source.get("context_for") in selected]
 
 _SENTENCE_END = re.compile(r'(?:[。！？；!?;\n]+|\.(?=\s|$))[”’"」』]*')
 _SCOPE = re.compile(r"^(?:适用(?:范围|对象)[：:]|本(?:条|规定)(?:仅)?适用于)")
