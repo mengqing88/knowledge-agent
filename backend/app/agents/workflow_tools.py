@@ -1,5 +1,6 @@
 """Bounded read-only MCP loop between document retrieval and answer analysis."""
 import asyncio
+import re
 import sys
 
 from app.agents.governance import digest
@@ -13,6 +14,12 @@ from app.core.schemas import ToolDecision
 from app.integrations.mcp_client import MCPClient, ServerConfig, configured_server, load_servers
 from app.jobs.services import check_attempt
 from app.knowledge.evidence import evidence_data, observation_text
+
+_LOG_QUESTION = re.compile(
+    r"日志|(?:运行|问答|任务|入库|上传|检索|模型|服务|队列|故障|失败|报错|超时).{0,12}"
+    r"(?:记录|失败|故障|错误|报错|超时)|\blogs?\b",
+    re.IGNORECASE,
+)
 
 
 def scope_identity(settings):
@@ -51,11 +58,11 @@ class WorkflowTools:
             if current.fingerprint() != server.fingerprint():
                 raise DomainError("工具配置已改变", 409)
 
-    async def catalog(self, corpus_id):
+    async def catalog(self, corpus_id, *, include_project_logs):
         servers = load_servers(self.w.settings) if self.w.settings.mcp_enabled else {}
         eligible = [s for s in servers.values() if self.w.owner_id in s.user_ids and
                     corpus_id in s.corpus_ids and s.read_tools]
-        if self.w.settings.project_logs_mcp_enabled:
+        if include_project_logs and self.w.settings.project_logs_mcp_enabled:
             eligible.insert(0, project_server())
         output = {}
         for server in eligible[:4]:
@@ -75,7 +82,8 @@ class WorkflowTools:
             return state
         with w.sessions() as db:
             corpus_id = db.get(Snapshot, state["snapshot_id"]).corpus_id
-        catalog = asyncio.run(self.catalog(corpus_id))
+        include_project_logs = bool(_LOG_QUESTION.search(state["question"]))
+        catalog = asyncio.run(self.catalog(corpus_id, include_project_logs=include_project_logs))
         if not catalog:
             return state
         while len(history) < w.limits["max_workflow_tool_calls"]:

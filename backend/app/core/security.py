@@ -12,7 +12,8 @@ def redact(value, settings):
         return value
     route_secrets = [os.environ.get(route.api_key_env, "") for route in settings.role_model_routes.values()
                      if route.api_key_env]
-    for secret in (settings.chat_api_key, settings.embedding_api_key, settings.milvus_token, *route_secrets):
+    personal_key = settings.personal_chat.api_key if settings.personal_chat else ""
+    for secret in (personal_key, settings.chat_api_key, settings.embedding_api_key, settings.milvus_token, *route_secrets):
         if secret:
             value = value.replace(secret, "[REDACTED]")
     value = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*", "Bearer [REDACTED]", value)

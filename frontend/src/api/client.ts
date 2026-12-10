@@ -1,4 +1,5 @@
-import type { Corpus, PaperVersion, Run, Snapshot, RunEvent, User, Member, Role, Trace, HistoryItem, Health, HealthReady, RetentionPreview, RetentionCleanupResult, CodeRepairTask, CodeRepairReview, RepairExperience, AnswerImpact, AnswerImpactDetail, AnswerImpactReview, ServiceMetrics } from '../types/index'
+import type { Corpus, PaperVersion, Run, Snapshot, RunEvent, User, Member, Role, Trace, HistoryItem, Health, HealthReady, RetentionPreview, RetentionCleanupResult, CodeRepairTask, CodeRepairReview, RepairExperience, AnswerImpact, AnswerImpactDetail, AnswerImpactReview, ServiceMetrics, BatchQuestionResult } from '../types/index'
+import type { PersonalModel, RunStatus } from '../types/index'
 
 export class ApiError extends Error {
   status: number
@@ -50,6 +51,11 @@ export const api = {
   register: (username: string, password: string) => request<User>('/api/auth/register', json('POST', {username, password})),
   me: () => request<User>('/api/auth/me'),
   logout: () => request('/api/auth/logout', json('POST')),
+  personalModel: (signal: AbortSignal) => request<PersonalModel>('/api/auth/me/chat-model', {signal}),
+  savePersonalModel: (body: Omit<PersonalModel, 'has_api_key'> & {api_key?: string}, signal: AbortSignal) =>
+    request<PersonalModel>('/api/auth/me/chat-model', {...json('PUT', body), signal}),
+  deletePersonalModel: (signal: AbortSignal) =>
+    request<PersonalModel>('/api/auth/me/chat-model', {method: 'DELETE', signal}),
   health: () => request<Health>('/api/health'),
   // Readiness may answer 503; the body is the guide, so do not throw on status.
   healthReady: async () => (await send('/api/health/ready')).body as HealthReady,
@@ -84,6 +90,11 @@ export const api = {
   },
   readSnapshot: (id: string) => request<Snapshot>(`/api/snapshots/${id}`),
   createRun: (id: string, question: string, key: string, parent?: string, mode = 'full_agent') => request<Run>('/api/question-runs', {...json('POST', {snapshot_id: id, question, parent_run_id: parent, mode}), headers: {'Content-Type': 'application/json', 'Idempotency-Key': key}}),
+  createRunBatch: (id: string, questions: string[], key: string, mode = 'full_agent') => request<{snapshot_id: string; results: BatchQuestionResult[]}>('/api/question-runs/batch', {...json('POST', {snapshot_id: id, questions, mode}), headers: {'Content-Type': 'application/json', 'Idempotency-Key': key}}),
+  batchStatus: (snapshotId: string, ids: string[], signal: AbortSignal) => {
+    const params = new URLSearchParams(ids.map(id => ['ids', id]))
+    return request<RunStatus[]>(`/api/snapshots/${snapshotId}/question-runs/status?${params}`, {signal})
+  },
   run: (id: string, signal?: AbortSignal) => request<Run>(`/api/question-runs/${id}`, {signal}),
   history: (id: string, cursor?: string) => paged<HistoryItem[]>(`/api/corpora/${id}/question-runs?limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
   cancel: (id: string) => request<Run>(`/api/question-runs/${id}/cancel`, json('POST')),

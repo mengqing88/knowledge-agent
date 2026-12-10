@@ -16,24 +16,23 @@ if (-not (Test-Path -LiteralPath '.env')) { Copy-Item -LiteralPath '.env.example
 
 分词词表首次下载需要联网，看到 `cl100k_base` 即可继续。若下载超时，恢复网络后重跑该命令，再启动服务。
 
-在本机 `.env` 中填写聊天服务的 `CHAT_BASE_URL`、`CHAT_API_KEY`、`MODEL`，以及向量服务的 `EMBEDDING_BASE_URL`、`EMBEDDING_API_KEY`、`EMBEDDING_MODEL`。聊天接口按服务选择 `CHAT_API_STYLE=responses` 或 `CHAT_API_STYLE=chat_completions`。两项服务都可使用兼容的本机接口。
-
-使用本机 Ollama 时，先安装并启动 Ollama，再下载两个模型。
+新复制的 `.env` 默认使用本机 Ollama 的 `qwen3:14b` 聊天模型。先安装并启动 Ollama，再下载聊天和向量模型。
 
 ```powershell
-ollama pull qwen3:4b
+ollama pull qwen3:14b
 ollama pull qwen3-embedding:0.6b
 ```
 
-然后在 `.env` 中填入以下配置。两个 Key 是本机接口的占位值。
+将向量配置填入 `.env`。两个 Key 是本机接口的占位值。切换供应商时，可在这里修改模型名、地址、密钥及聊天接口类型。
 
 ```dotenv
 CHAT_BASE_URL=http://127.0.0.1:11434/v1
 CHAT_API_KEY=ollama
 CHAT_API_STYLE=chat_completions
 CHAT_JSON_SCHEMA_ENABLED=true
-MODEL=qwen3:4b
-MODEL_TIMEOUT_SECONDS=120
+MODEL=qwen3:14b
+MODEL_TIMEOUT_SECONDS=300
+MAX_RUN_SECONDS=600
 EMBEDDING_BASE_URL=http://127.0.0.1:11434/v1
 EMBEDDING_API_KEY=ollama
 EMBEDDING_MODEL=qwen3-embedding:0.6b
@@ -54,6 +53,8 @@ $env:MCP_ENABLED = 'false'
 2. 上传 `data/readme-demo/示例制度.txt`，等资料变为「可用」。在「成员」里新建一位阅读者，密码至少 8 位。
 3. 在另一个浏览器窗口使用阅读者账号登录。同一浏览器可用隐私窗口。勾选示例文件，选择「单轮 RAG（对照）」，提问「差旅报销申请需要谁批准？」
 4. 在管理员窗口打开「待审核答案」，检查是否回答「直属主管批准」以及引用是否支持结论，再点击「通过并发布」。在阅读者窗口刷新，打开这条问答的「原文支持」，可核对摘录并下载原文。
+
+普通用户可以从右上角「个人模型」配置公网 HTTPS 的 OpenAI 兼容 API，用于自己创建的知识库。服务商会收到问题和用于回答的原文片段。别人共享给你的知识库使用项目默认模型。 [个人模型用法](docs/guides/启动与日常使用.md#个人模型)
 
 演示结束后用同一目录停止服务。
 
@@ -119,7 +120,7 @@ uv pip install --python tmp/rag-reranker-env/Scripts/python.exe -r evaluation/re
 | `backend/` | API、配置、数据库迁移、知识检索、问答和后台任务 |
 | `frontend/` | 组件、API 客户端、运行逻辑、类型和样式 |
 | `scripts/` | 启停、迁移、依赖检查和本地模型准备 |
-| `deploy/`、`docker/` | 依赖与隔离验收配置、代码修复沙箱镜像 |
+| `deploy/`、`docker/` | Milvus 配置、API 容器与代码修复沙箱镜像 |
 
 ## 检查启动状态
 

@@ -1,7 +1,7 @@
-import type { Run, RunEvent } from '../../types/index.ts'
+import type { Run, RunEvent, RunStatus } from '../../types/index.ts'
 
 export const terminalKinds = new Set(['completed', 'failed', 'cancelled', 'review_pending', 'rejected'])
-export const isActiveRun = (run: Run) => run.status === 'queued' || run.status === 'running'
+export const isActiveRun = (run: RunStatus) => run.status === 'queued' || run.status === 'running'
 
 export function mergeEvents(current: RunEvent[], incoming: RunEvent[]): RunEvent[] {
   const bySeq = new Map(current.map(event => [event.seq, event]))
@@ -21,7 +21,7 @@ export function runProgress(run: Run, events: RunEvent[]) {
     {id: 'publish', label: '发布前复核'},
   ]
   const attempt = Math.max(run.attempt, ...events.map(event => event.attempt))
-  let stage = '', round = 0, revisions = 0
+  let stage = '', round = 0, revisions = 0, waitingForQuota = false
   let queriesDone: number | undefined, queriesTotal: number | undefined
   let candidates: number | undefined, evidence: number | undefined
   for (const event of events) {
@@ -29,11 +29,16 @@ export function runProgress(run: Run, events: RunEvent[]) {
     const p = event.payload
     if (event.kind === 'node_started' && typeof p.node === 'string' && p.node !== 'route') {
       stage = p.node
+      waitingForQuota = false
       if (stage === 'retriever') {queriesDone = queriesTotal = candidates = evidence = undefined}
     }
     if (event.kind === 'model_started') {
+      waitingForQuota = false
       const roles: Record<string, string> = {Planner: 'planner', Embedding: 'retriever', Reranker: 'reranker', EvidenceGate: 'evidence_gate', ToolRouter: 'tools', Analyst: 'analyst', Verifier: 'verifier'}
       stage = roles[String(p.role)] || stage
+    }
+    if (event.kind === 'provider_http' && (p.phase === 'quota_wait' || p.phase === 'quota_reserved')) {
+      waitingForQuota = p.phase === 'quota_wait'
     }
     if (event.kind === 'local_rerank_started') {
       stage = 'reranker'
@@ -50,12 +55,19 @@ export function runProgress(run: Run, events: RunEvent[]) {
     if (!stage && ['planner', 'retriever', 'analyst', 'verifier'].includes(event.kind)) stage = event.kind
   }
   const index = steps.findIndex(step => step.id === stage)
-  const title = stage ? `正在${steps[index]?.label || '处理'}` : (run.status === 'queued' ? '排队等待执行' : '准备处理')
+  const title = run.status === 'running' && waitingForQuota
+    ? '等待模型配额释放，将自动继续'
+    : stage ? `正在${steps[index]?.label || '处理'}` : (run.status === 'queued' ? '排队等待执行' : '准备处理')
   return {steps, index, title, attempt, round, revisions, queriesDone, queriesTotal, candidates, evidence}
 }
 
 export function elapsedTime(createdAt: string, now: number) {
-  const seconds = elapsedSeconds(createdAt, now)
+  return formatRunDuration(elapsedSeconds(createdAt, now))
+}
+
+export function formatRunDuration(value: number) {
+  if (value > 0 && value < 1) return '不到 1 秒'
+  const seconds = Math.floor(value)
   return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
 }
 

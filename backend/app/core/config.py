@@ -3,10 +3,10 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, StrictInt, field_validator, model_validator
+from pydantic import Field, PrivateAttr, StrictInt, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from app.agents.model_routing import ROLES, ModelRoute
+from app.agents.model_routing import ROLES, ModelRoute, ResolvedRoute
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -20,9 +20,10 @@ class Settings(BaseSettings):
     local_user_id: str = "local-user"
     chat_api_key: str = ""
     chat_base_url: str = ""
-    model: str = ""
+    model: str = "qwen3:14b"
     chat_api_style: str = "responses"
     chat_json_schema_enabled: bool = False
+    _personal_chat: ResolvedRoute | None = PrivateAttr(default=None)
     role_model_routes: dict[str, ModelRoute] = Field(default_factory=dict)
     role_output_token_limits: dict[str, StrictInt] = Field(default_factory=dict)
     reranker_backend: Literal["llm", "rerank_api"] = "llm"
@@ -52,8 +53,8 @@ class Settings(BaseSettings):
     provider_quota_enabled: bool = True
     provider_quota_redis_url: str = "redis://127.0.0.1:56379/0"
     provider_quota_namespace: str = Field("paperqa_model_quota", pattern=r"^[A-Za-z0-9_-]{1,60}$")
-    provider_quota_rpm: int = Field(30, ge=1, le=10000)
-    provider_quota_tpm: int = Field(200000, ge=100, le=10000000)
+    provider_quota_rpm: int = Field(60, ge=1, le=10000)
+    provider_quota_tpm: int = Field(400000, ge=100, le=10000000)
     embedding_api_key: str = ""
     embedding_base_url: str = ""
     embedding_model: str = ""
@@ -74,8 +75,8 @@ class Settings(BaseSettings):
     max_upload_mb: int = 40
     max_retrieval_rounds: int = Field(2, ge=1, le=4)
     max_revision_rounds: int = Field(1, ge=0, le=3)
-    max_model_calls: int = Field(8, ge=1, le=20)
-    max_run_seconds: int = Field(240, ge=15, le=900)
+    max_model_calls: int = Field(20, ge=1, le=20)
+    max_run_seconds: int = Field(600, ge=15, le=3000)
     max_context_chars: int = Field(28000, ge=1000, le=100000)
     max_request_input_tokens: int = Field(120000, ge=1000, le=1000000)
     max_run_tokens: int = Field(1000000, ge=1000, le=10000000)
@@ -87,14 +88,14 @@ class Settings(BaseSettings):
     embedding_price_per_million: float | None = Field(None, ge=0, allow_inf_nan=False)
     price_currency: str = ""
     price_source: str = ""
-    model_timeout_seconds: int = Field(45, ge=5, le=120)
+    model_timeout_seconds: int = Field(300, ge=5, le=1500)
     provider_max_retries: int = Field(1, ge=0, le=2)
     provider_backoff_seconds: float = Field(0.5, ge=0, le=5)
     provider_backoff_jitter: float = Field(.25, ge=0, le=1, allow_inf_nan=False)
     circuit_failure_threshold: int = Field(3, ge=1, le=20)
     circuit_cooldown_seconds: float = Field(30, ge=1, le=300)
     max_pending_jobs: int = Field(40, ge=1, le=1000)
-    max_pending_runs_per_user: int = Field(3, ge=1, le=100)
+    max_pending_runs_per_user: int = Field(10, ge=1, le=100)
     max_running_jobs: int = Field(2, ge=1, le=32)
     max_job_attempts: int = Field(3, ge=1, le=10)
     max_ingest_seconds: int = Field(600, ge=15, le=3600)
@@ -141,6 +142,22 @@ class Settings(BaseSettings):
         if self.provider_quota_enabled and not self.provider_quota_redis_url.startswith(("redis://", "rediss://")):
             raise ValueError("模型共享配额需要 Redis 地址")
         return self
+
+    @property
+    def personal_chat(self) -> ResolvedRoute | None:
+        return self._personal_chat
+
+    def with_personal_chat(self, route: ResolvedRoute):
+        effective = self.model_copy(update={
+            "model": route.model,
+            "chat_api_style": route.api_style,
+            "chat_json_schema_enabled": False,
+            "chat_input_price_per_million": None,
+            "chat_output_price_per_million": None,
+            "workflow_mcp_enabled": False,
+        })
+        effective._personal_chat = route
+        return effective
 
 
 @lru_cache

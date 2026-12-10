@@ -1,13 +1,16 @@
 """Celery schedules durable DB jobs. Leases protect against duplicate delivery and process loss."""
+from threading import Lock
+
 from celery import Celery
 
 from app.core.config import get_settings
 
 settings = get_settings()
+checkpoint_setup_lock = Lock()
 celery_app = Celery("team_knowledge", broker=settings.celery_broker_url)
 celery_app.conf.update(
     task_ignore_result=True, task_serializer="json", accept_content=["json"],
-    broker_connection_retry_on_startup=True, worker_prefetch_multiplier=1, worker_concurrency=1,
+    broker_connection_retry_on_startup=True, worker_prefetch_multiplier=1, worker_concurrency=settings.max_running_jobs,
     task_acks_late=True, task_reject_on_worker_lost=True,
     beat_schedule={"recover-and-dispatch": {"task": "knowledge.execute_next", "schedule": 1.0,
                                           "options": {"expires": 6}}},
@@ -33,5 +36,6 @@ def execute_next():
           if settings.database_url.startswith("postgresql") else nullcontext(None))
     with cm as saver:
         if saver:
-            saver.setup()
+            with checkpoint_setup_lock:
+                saver.setup()
         process_job(Session, settings, ModelProvider(settings), job, saver)

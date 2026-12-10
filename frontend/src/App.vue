@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { BookOpen, CircleAlert, ClipboardCheck, LoaderCircle, LogOut, Wrench, X } from 'lucide-vue-next'
+import { BookOpen, CircleAlert, ClipboardCheck, LoaderCircle, LogOut, Settings, Wrench, X } from 'lucide-vue-next'
 import { api, ApiError, cancelPendingRequests, MAX_SNAPSHOT_DOCUMENTS, snapshotLimitMessage } from './api/client'
 import ConversationPanel from './components/ConversationPanel.vue'
 import EvidencePanel from './components/EvidencePanel.vue'
@@ -19,7 +19,7 @@ import { refreshAfterUpload } from './features/documents/uploadRecovery'
 import { createUploadSubmitter } from './features/documents/uploadSubmission'
 import { reconcileCorpusAccess, reconcileMemberMutation } from './features/members/memberRecovery'
 import { createRunSubmitter } from './features/runs/runSubmission'
-import { mergeEvents, runProgress, runTiming } from './features/runs/runProgress'
+import { isActiveRun, mergeEvents, runProgress, runTiming } from './features/runs/runProgress'
 import { watchRun } from './features/runs/runStream'
 import { loadRunView, reviewRunAnswer } from './features/runs/runView'
 import type { RunView } from './features/runs/runView'
@@ -29,7 +29,7 @@ import {canEdit as canEditCorpus, canReviewAnswers as canReviewAnswersCorpus, is
 import {createViewRouter, parseView, resolveView, VIEW_LABELS, WORKBENCH_VIEWS, type WorkbenchView} from './features/navigation/workbenchRoute'
 import {needsSetupGuide, setupGuide} from './features/setup/setupGuide'
 import {answerNames, connectionNames, describeDegradations, feedbackNames, roleNames, statusNames} from './features/ui/labels'
-import type { Corpus, PaperVersion, Run, RunEvent, Snapshot, Evidence, User, Member, Role, Trace, HistoryItem, Health, HealthReady } from './types/index'
+import type { BatchQuestionResult, Corpus, PaperVersion, Run, RunEvent, Snapshot, Evidence, User, Member, Role, Trace, HistoryItem, Health, HealthReady } from './types/index'
 
 const user = ref<User | null>(null), booting = ref(true), busy = ref(false), loading = ref(false)
 const error = ref(''), notice = ref(''), username = ref('admin'), password = ref('')
@@ -43,7 +43,7 @@ const papers = ref<PaperVersion[]>([]), selectedIds = ref<string[]>([]), history
 const snapshot = ref<Snapshot | null>(null), run = ref<Run | null>(null), events = ref<RunEvent[]>([])
 const question = ref(''), followup = ref(''), evidence = ref<Evidence | null>(null), trace = ref<Trace | null>(null)
 const mode = ref('full_agent'), search = ref(''), folderFilter = ref(''), showVersions = ref(false)
-const modal = ref<'corpus' | 'rename-corpus' | 'upload' | 'edit' | 'members' | 'delete' | 'evaluation' | 'answer-impacts' | 'service-metrics' | 'code-repair' | 'retention' | null>(null)
+const modal = ref<'corpus' | 'rename-corpus' | 'upload' | 'edit' | 'members' | 'delete' | 'evaluation' | 'answer-impacts' | 'service-metrics' | 'code-repair' | 'retention' | 'personal-model' | null>(null)
 const corpusName = ref(''), documentTitle = ref(''), documentFolder = ref(''), documentTags = ref('')
 const targetDocument = ref<PaperVersion | null>(null), uploadFile = ref<File | null>(null)
 const members = ref<Member[]>([]), memberName = ref(''), memberPassword = ref(''), memberRole = ref<Role>('reader')
@@ -95,6 +95,7 @@ const timing = computed(() => run.value ? runTiming(run.value, events.value, clo
 const storageKey = () => `kb:${user.value?.id}:${selectedCorpusId.value}:run`
 function clearSessionState() {
   cancelPendingRequests(); disconnect(); context++; paperListLoader.cancel()
+  resetBatch()
   paperListPollingPausedForCorpus = ''
   user.value = null; corpora.value = []; selectedCorpusId.value = ''
   papers.value = []; selectedIds.value = []; history.value = []
@@ -166,6 +167,7 @@ async function loadMoreHistory() {
 }
 async function chooseCorpus() {
   paperListLoader.cancel()
+  resetBatch()
   if (notice.value === uploadListRetryNotice) notice.value = ''
   const g = ++context; disconnect(); run.value = null; snapshot.value = null; events.value = []; trace.value = null; evidence.value = null
   papers.value = []; selectedIds.value = []; history.value = []; folderFilter.value = ''; search.value = ''; modal.value = null; error.value = ''; loading.value = true
@@ -469,6 +471,107 @@ async function startRun(text: string, parent?: string) {
     question.value = ''; followup.value = ''; localStorage.setItem(storageKey(), created.id); connectEvents(created.id); await refreshHistory()
   })
 }
+// 多问题：一次提交多条独立问题，共用同一快照，每条各自成 run。
+const multiMode = ref(false), batchQuestions = ref(''), batchResults = ref<BatchQuestionResult[]>([]), batchBusy = ref(false)
+let batchPoll: number | undefined
+let batchStatusRequest: AbortController | undefined
+let pendingBatch: {signature: string; key: string} | undefined
+
+function stopBatchPolling() {
+  window.clearTimeout(batchPoll)
+  batchStatusRequest?.abort()
+  batchStatusRequest = undefined
+}
+
+function resetBatch() {
+  stopBatchPolling()
+  pendingBatch = undefined
+  batchQuestions.value = ''; batchResults.value = []; batchBusy.value = false; multiMode.value = false
+}
+
+async function startBatch(text: string) {
+  const ownerId = user.value?.id, corpusId = selectedCorpusId.value, g = context
+  const versionIds = selectedIds.value.slice(), runMode = mode.value
+  if (!ownerId || batchBusy.value || !versionIds.length || batchResults.value.some(item => item.run &&
+      !item.unavailable && isActiveRun(item.run))) return
+  const questions = text.split('\n').map(line => line.trim()).filter(Boolean)
+  if (questions.length < 2) {error.value = '请至少输入两个问题，每行一个。'; return}
+  if (questions.length > 10) {error.value = '一次最多提交十个问题。'; return}
+  if (new Set(questions).size !== questions.length) {error.value = '问题不能重复。'; return}
+  batchBusy.value = true; error.value = ''; notice.value = ''
+  const active = () => g === context && selectedCorpusId.value === corpusId && user.value?.id === ownerId
+  try {
+    const signature = JSON.stringify([ownerId, corpusId, [...versionIds].sort(), questions, runMode])
+    if (pendingBatch?.signature !== signature) {
+      const capacity = await api.snapshotCapacity(corpusId, versionIds, runMode)
+      if (!active()) return
+      if (capacity.applies && !capacity.allowed) {
+        error.value = `所选资料超过检索上限（${(capacity.max_characters || 0).toLocaleString()} 字符 / ${(capacity.max_chunks || 0).toLocaleString()} 片段），请取消部分文档后重试。`
+        return
+      }
+      pendingBatch = {signature, key: crypto.randomUUID()}
+    }
+    const {key} = pendingBatch
+    const snap = await api.snapshot(corpusId, versionIds, runMode, `${key}-snap`)
+    if (!active()) return
+    const body = await api.createRunBatch(snap.id, questions, key, runMode)
+    if (!active()) return
+    pendingBatch = undefined
+    batchResults.value = body.results
+    batchQuestions.value = ''
+    const accepted = body.results.filter(item => item.run).length
+    notice.value = accepted === questions.length
+      ? `已提交 ${accepted} 个问题，空闲时并行处理。`
+      : `已提交 ${accepted} 个问题，${questions.length - accepted} 个未提交。`
+    watchBatch(snap.id)
+    await refreshHistory()
+  } catch (e) {
+    if (active()) showError(e)
+  } finally {
+    if (active()) batchBusy.value = false
+  }
+}
+
+function watchBatch(snapshotId: string) {
+  stopBatchPolling()
+  const request = new AbortController()
+  batchStatusRequest = request
+  function activeIds() {
+    return batchResults.value.flatMap(item => item.run && !item.unavailable && isActiveRun(item.run) ? [item.run.id] : [])
+  }
+  function applyStatuses(ids: string[], latest: Awaited<ReturnType<typeof api.batchStatus>>) {
+    const byId = new Map(latest.map(row => [row.id, row]))
+    batchResults.value = batchResults.value.map(item => {
+      if (!item.run || !ids.includes(item.run.id)) return item
+      const fresh = byId.get(item.run.id)
+      return fresh ? {...item, run: {...item.run, ...fresh}} : {...item, unavailable: true}
+    })
+  }
+  async function poll() {
+    const ids = activeIds()
+    if (request.signal.aborted || !ids.length) return
+    try {
+      const latest = await api.batchStatus(snapshotId, ids, request.signal)
+      if (request.signal.aborted) return
+      applyStatuses(ids, latest)
+    } catch (e) {
+      if (request.signal.aborted) return
+      const status = apiStatus(e)
+      if (status === 401) {showError(e); return}
+      if (status === 403 || status === 404) applyStatuses(ids, [])
+    }
+    if (activeIds().length) batchPoll = window.setTimeout(poll, 2000)
+    else void refreshHistory().catch(e => {if (!request.signal.aborted) showError(e)})
+  }
+  void poll()
+}
+async function retryBatchFailed() {
+  const failed = batchResults.value.filter(item => item.error).map(item => item.question)
+  if (!failed.length) return
+  if (failed.length === 1) {multiMode.value = false; question.value = failed[0]}
+  else {multiMode.value = true; batchQuestions.value = failed.join('\n')}
+  notice.value = '已把未提交的问题放回输入框，请确认材料后再次提交。'
+}
 async function openRun(id: string) {
   const g = context; disconnect(); const generation = stream
   const view = await loadRunView(id, api, () => g === context && generation === stream)
@@ -592,7 +695,7 @@ onMounted(async () => {
   }, 3000)
   clockTimer = window.setInterval(() => {if (isRunning.value || hasQueuedPapers.value) clockNow.value = Date.now()}, 1000)
 })
-onUnmounted(() => {disconnect(); context++; paperListLoader.cancel(); window.clearInterval(documentTimer); window.clearInterval(clockTimer); window.removeEventListener('popstate', viewRouter.sync)})
+onUnmounted(() => {disconnect(); context++; paperListLoader.cancel(); window.clearInterval(documentTimer); window.clearInterval(clockTimer); stopBatchPolling(); window.removeEventListener('popstate', viewRouter.sync)})
 </script>
 
 <template>
@@ -606,7 +709,7 @@ onUnmounted(() => {disconnect(); context++; paperListLoader.cancel(); window.cle
     <header class="topbar">
       <div class="brand"><span class="brand-mark"><BookOpen :size="16" /></span><span>团队知识库</span><span class="brand-dot"></span><span class="brand-sub">有出处的团队答案</span></div>
       <nav class="view-switch" aria-label="工作台视图"><button v-for="item in viewOptions" :key="item.key" v-show="item.key !== 'review' || canReviewAnswers" type="button" :class="{active: workspaceView === item.key}" :aria-current="workspaceView === item.key ? 'page' : undefined" @click="goToView(item.key)">{{ item.label }}<small v-if="item.key === 'review' && answerReviewQueue.length">{{ answerReviewQueue.length }}</small></button></nav>
-      <div class="top-actions"><span class="connection">{{ health?.diagnostic_mode ? '本地演示' : '本机服务' }}</span><span class="user-chip">{{ user.username }}</span><button v-if="isAdmin && guideDismissed && needsSetupGuide(guideItems)" class="icon-button" title="依赖检查" @click="guideDismissed = false"><CircleAlert :size="16" /></button><button v-if="canReviewAnswers" class="icon-button" title="待审核答案" @click="goToView('review')"><ClipboardCheck :size="16" /></button><details v-if="canReviewAnswers" class="nav-menu"><summary title="扩展能力"><Wrench :size="13" />扩展</summary><div class="nav-menu-list"><button type="button" @click="modal = 'evaluation'; closeNav($event)">固定问题集评测</button><button v-if="canEdit" type="button" @click="modal = 'answer-impacts'; closeNav($event)">受变更影响的答案</button><button v-if="isAdmin" type="button" @click="modal = 'service-metrics'; closeNav($event)">服务指标</button><button v-if="isAdmin" type="button" @click="modal = 'retention'; closeNav($event)">清理旧记录</button><button v-if="codeRepairAvailable" type="button" @click="modal = 'code-repair'; closeNav($event)">隔离代码修复</button><p v-else class="nav-menu-note">代码修复属于扩展能力，需管理员在服务端配置仓库根目录后开放。</p></div></details><button class="icon-button" title="退出登录" @click="logout"><LogOut :size="16" /></button></div>
+      <div class="top-actions"><span class="connection">{{ health?.diagnostic_mode ? '本地演示' : '本机服务' }}</span><span class="user-chip">{{ user.username }}</span><button class="icon-button" title="个人模型" aria-label="个人模型" @click="modal = 'personal-model'"><Settings :size="16" /></button><button v-if="isAdmin && guideDismissed && needsSetupGuide(guideItems)" class="icon-button" title="依赖检查" @click="guideDismissed = false"><CircleAlert :size="16" /></button><button v-if="canReviewAnswers" class="icon-button" title="待审核答案" @click="goToView('review')"><ClipboardCheck :size="16" /></button><details v-if="canReviewAnswers" class="nav-menu"><summary title="扩展能力"><Wrench :size="13" />扩展</summary><div class="nav-menu-list"><button type="button" @click="modal = 'evaluation'; closeNav($event)">固定问题集评测</button><button v-if="canEdit" type="button" @click="modal = 'answer-impacts'; closeNav($event)">受变更影响的答案</button><button v-if="isAdmin" type="button" @click="modal = 'service-metrics'; closeNav($event)">服务指标</button><button v-if="isAdmin" type="button" @click="modal = 'retention'; closeNav($event)">清理旧记录</button><button v-if="codeRepairAvailable" type="button" @click="modal = 'code-repair'; closeNav($event)">隔离代码修复</button><p v-else class="nav-menu-note">代码修复属于扩展能力，需管理员在服务端配置仓库根目录后开放。</p></div></details><button class="icon-button" title="退出登录" @click="logout"><LogOut :size="16" /></button></div>
     </header>
     <div v-if="health?.diagnostic_mode" class="demo-notice">当前使用 SQLite 本地演示，异步任务由 {{ health.execution === 'celery' ? 'Celery' : '数据库 worker' }} 执行。PostgreSQL / Milvus 的实际联调仍需启动 Docker。</div>
     <div v-if="error" class="global-message error-banner" role="alert"><CircleAlert :size="16" /><span>{{ error }}</span><button class="icon-button" title="关闭错误" @click="error = ''"><X :size="15" /></button></div>
@@ -643,10 +746,14 @@ onUnmounted(() => {disconnect(); context++; paperListLoader.cancel(); window.cle
         :selected-count="selectedIds.length" :scope-limit-message="scopeLimitMessage"
         :status-names="statusNames" :answer-names="answerNames"
         :connection-names="connectionNames" :feedback-names="feedbackNames"
+        v-model:batchQuestions="batchQuestions" v-model:multiMode="multiMode"
+        :batch-results="batchResults" :batch-busy="batchBusy"
         @cancel="cancelRun" @replay="replay" @decide="decideCurrentAnswer"
         @select-evidence="selectEvidence" @send-feedback="sendFeedback"
         @load-feedback="loadFeedback" @load-trace="loadTrace"
         @start-question="startRun(question)" @start-followup="startRun(followup, run?.id)"
+        @start-batch="startBatch(batchQuestions)" @retry-batch="retryBatchFailed"
+        @open-batch-run="openRun($event).catch(showError)"
       />
       <EvidencePanel v-show="workspaceView === 'question'" :evidence="evidence" @close="evidence = null" />
       <ReviewQueuePanel v-if="workspaceView === 'review'" :queue="answerReviewQueue" @select="selectAnswerReview" @close="goToView('library')" />
@@ -662,6 +769,7 @@ onUnmounted(() => {disconnect(); context++; paperListLoader.cancel(); window.cle
       @pick-file="pickFile" @remove-document="removeDocument" @set-role="setRole"
       @remove-member="removeMember" @add-member="addMember"
       @download-template="downloadTemplate" @select-answer-review="selectAnswerReview"
+      @session-expired="showError"
     />
   </div>
 </template>

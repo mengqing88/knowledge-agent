@@ -1,5 +1,5 @@
 import hashlib
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -25,11 +25,13 @@ from app.core.models import (
     now,
     uid,
 )
+from app.core.personal_models import check_personal_model, personal_chat_route, personal_model_for_run
 from app.jobs.capacity import admit_job, lock_workload, running_jobs
 from app.knowledge.evidence import evidence_data
 from app.knowledge.retrieval_capacity import context_retrieval_enabled, validate_snapshot_capacity
 
 TERMINAL = {"completed", "failed", "cancelled", "review_pending", "rejected"}
+PROCESSING_END_EVENTS = ("completed", "failed", "cancelled", "review_pending")
 RAW_HISTORY_QUESTION_LIMIT = 4
 
 
@@ -194,14 +196,17 @@ def create_run(db, request, key: str, owner_id: str, settings, replay_of=None):
     questions_to_compress = list(dict.fromkeys(questions_to_compress))
     if request.mode == "baseline_rag":
         conversation_summary, questions_to_compress = "", []
+    personal = personal_model_for_run(db, snapshot, owner_id)
+    run_settings = settings.with_personal_chat(personal_chat_route(personal)) if personal else settings
     run = QuestionRun(id=uid(), owner_id=owner_id, snapshot_id=snapshot.id,
                       question=request.question, parent_run_id=request.parent_run_id, mode=request.mode,
                       idempotency_key=key, status="queued",
-                      config=freeze_execution(settings, snapshot, request.question, context,
+                      config=freeze_execution(run_settings, snapshot, request.question, context,
                           freeze_memory_context(db, owner_id, snapshot.corpus_id, request.question,
                                                 digest(snapshot.manifest)), replay_of=replay_of,
                           conversation_summary=conversation_summary,
-                          questions_to_compress=questions_to_compress))
+                          questions_to_compress=questions_to_compress,
+                          personal_model_revision=personal.revision if personal else None))
     try:
         db.add(run)
         db.flush()
@@ -228,6 +233,7 @@ def check_attempt(db, run_id: str, attempt: int, lock=False):
     if not run or run.attempt != attempt or run.status != "running" or run.cancel_requested:
         raise InterruptedRun()
     check_snapshot_access(db, db.get(Snapshot, run.snapshot_id), run.owner_id, current=True)
+    check_personal_model(db, run)
     return run
 
 
@@ -346,6 +352,28 @@ def answer_content_hash(data):
         "evidence": sorted(data["evidence"], key=lambda source: source["id"])})
 
 
+def run_statuses(db, runs):
+    finished_ids = [run.id for run in runs if run.status in TERMINAL]
+    finished_at = {}
+    if finished_ids:
+        finished_at = dict(db.execute(select(RunEvent.run_id, func.min(RunEvent.created_at)).where(
+            RunEvent.run_id.in_(finished_ids), RunEvent.kind.in_(PROCESSING_END_EVENTS)
+        ).group_by(RunEvent.run_id)).all())
+    statuses = []
+    for run in runs:
+        end = finished_at.get(run.id)
+        elapsed = None
+        if end is not None:
+            start = run.created_at
+            if start.tzinfo is None:
+                start = start.replace(tzinfo=timezone.utc)
+            if end.tzinfo is None:
+                end = end.replace(tzinfo=timezone.utc)
+            elapsed = round(max(0, (end - start).total_seconds()), 3)
+        statuses.append({"id": run.id, "status": run.status, "error": run.error, "elapsed_seconds": elapsed})
+    return statuses
+
+
 def run_data(db, run, viewer_id: str | None = None):
     answer = db.scalar(select(AnswerRevision).where(AnswerRevision.run_id == run.id).order_by(
         AnswerRevision.revision.desc()).limit(1))
@@ -371,10 +399,10 @@ def run_data(db, run, viewer_id: str | None = None):
                         RunEvent.run_id == run.id,
                         RunEvent.kind.in_(("retrieval_degraded", "local_rerank_degraded")),
                     ).order_by(RunEvent.seq).limit(5))]
-    return {"id": run.id, "request_id": run.id, "question": run.question, "snapshot_id": run.snapshot_id,
+    return {**run_statuses(db, [run])[0], "request_id": run.id, "question": run.question, "snapshot_id": run.snapshot_id,
             "is_owner": viewer_id == run.owner_id,
             "corpus_id": snapshot.corpus_id, "parent_run_id": run.parent_run_id,
-            "status": run.status, "mode": run.mode, "attempt": run.attempt, "error": run.error,
+            "mode": run.mode, "attempt": run.attempt,
             "config": run.config, "state": run.state if visible_state else {},
             "created_at": run.created_at.isoformat(),
             "answer": answer_payload,

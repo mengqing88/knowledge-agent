@@ -20,6 +20,13 @@ class Register(Login):
     pass
 
 
+class PersonalModelUpdate(StrictModel):
+    base_url: str = Field(min_length=1, max_length=512)
+    model: str = Field(min_length=1, max_length=200)
+    api_key: str | None = Field(default=None, min_length=1, max_length=2048, pattern=r"^[!-~]+$", repr=False)
+    enabled: bool
+
+
 class MemberCreate(StrictModel):
     username: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_.-]+$")
     password: str | None = Field(None, min_length=8, max_length=128)
@@ -77,6 +84,32 @@ class RunCreate(StrictModel):
         return value.strip()
 
 
+class RunBatchCreate(StrictModel):
+    """A batch of independent questions over one fixed snapshot (multi-question).
+
+    Each question becomes its own run: its own answer, review and history entry.
+    They are independent, not sub-questions of one answer.
+    """
+    snapshot_id: str
+    questions: list[str] = Field(min_length=2, max_length=10)
+    mode: Literal["baseline_rag", "full_agent", "without_verifier"] = "full_agent"
+
+    @field_validator("questions")
+    @classmethod
+    def clean_questions(cls, values):
+        cleaned = []
+        for value in values:
+            text = value.strip()
+            if len(text) < 2:
+                raise ValueError("每个问题至少需要两个非空白字符")
+            if len(text) > 4000:
+                raise ValueError("单个问题不能超过 4000 字符")
+            cleaned.append(text)
+        if len(set(cleaned)) != len(cleaned):
+            raise ValueError("同一批问题不能重复")
+        return cleaned
+
+
 class Subquestion(StrictModel):
     id: str = Field(min_length=1, max_length=40)
     target: str = Field(min_length=1, max_length=400)
@@ -94,6 +127,7 @@ class Plan(StrictModel):
     normalized_question: str = Field(min_length=1, max_length=4000)
     needs_clarification: bool = False
     clarification: str | None = Field(None, max_length=1000)
+    clarification_kind: Literal["user_context", "evidence"] | None = None
     subquestions: list[Subquestion] = Field(default_factory=list, max_length=5)
     conversation_summary: str = Field("", max_length=1200)
 
@@ -127,7 +161,8 @@ class EvidenceReadiness(StrictModel):
 
 
 class EvidenceGate(StrictModel):
-    reviews: list[EvidenceReadiness] = Field(min_length=1, max_length=5)
+    # Leave room for redundant entries. The workflow validates one judgment per planned question.
+    reviews: list[EvidenceReadiness] = Field(min_length=1, max_length=10)
 
 
 Relation = Literal["supports", "qualifies", "contradicts", "background"]

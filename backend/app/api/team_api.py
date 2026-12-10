@@ -2,6 +2,7 @@ from datetime import timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from fastapi.responses import JSONResponse
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -16,7 +17,7 @@ from app.core.auth import (
     token_hash,
     verify_password,
 )
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.db import get_db
 from app.core.errors import DomainError
 from app.core.models import (
@@ -27,12 +28,14 @@ from app.core.models import (
     ModelCall,
     Paper,
     PaperVersion,
+    PersonalModel,
     QuestionRun,
     RunEvent,
     Snapshot,
     User,
     now,
 )
+from app.core.personal_models import delete_personal_model, save_personal_model
 from app.core.schemas import (
     CorpusCreate,
     DocumentUpdate,
@@ -40,11 +43,13 @@ from app.core.schemas import (
     MemberCreate,
     MemberDisable,
     MemberPassword,
+    PersonalModelUpdate,
     Register,
     RetentionCleanup,
     RoleUpdate,
     RunCreate,
 )
+from app.integrations.personal_endpoint import normalize_endpoint
 from app.jobs.metrics import service_metrics
 from app.jobs.services import TERMINAL, create_run, emit, owned, run_data
 from app.knowledge import retention as retention_module
@@ -104,6 +109,39 @@ def register(body: Register, response: Response, db: DB):
 @router.get("/api/auth/me")
 def me(user: CurrentUser):
     return user_data(user)
+
+
+def personal_model_data(current):
+    return JSONResponse({"enabled": current.enabled if current else False,
+                         "base_url": current.base_url if current else "", "model": current.model if current else "",
+                         "has_api_key": current is not None}, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/api/auth/me/chat-model")
+def read_personal_model(user: CurrentUser, db: DB):
+    return personal_model_data(db.get(PersonalModel, user.id))
+
+
+@router.put("/api/auth/me/chat-model")
+def update_personal_model(body: PersonalModelUpdate, user: CurrentUser, db: DB,
+                          settings: Annotated[Settings, Depends(get_settings)]):
+    model = body.model.strip()
+    if not model or any(ord(char) < 32 for char in model):
+        raise DomainError("请填写服务商提供的模型名", 422, "personal_model_name_invalid")
+    try:
+        base_url = normalize_endpoint(body.base_url)
+    except ValueError as exc:
+        raise DomainError(str(exc), 422, "personal_model_endpoint") from None
+    if len(base_url) > 512 or (body.api_key and (body.api_key in base_url or body.api_key in model)):
+        raise DomainError("请分别填写 API 地址、模型名和密钥", 422, "personal_model_invalid")
+    current = save_personal_model(db, settings, user.id, base_url, model, body.api_key, body.enabled)
+    return personal_model_data(current)
+
+
+@router.delete("/api/auth/me/chat-model")
+def remove_personal_model(user: CurrentUser, db: DB):
+    delete_personal_model(db, user.id)
+    return personal_model_data(None)
 
 
 @router.post("/api/auth/logout")

@@ -33,7 +33,7 @@ def main():
     elif args.command in ("celery", "beat"):
         from app.jobs.tasks import celery_app
         if args.command == "celery":
-            celery_app.worker_main(["worker", "--pool=solo", "--loglevel=INFO", *rest])
+            celery_app.worker_main(["worker", "--pool=threads", "--loglevel=INFO", *rest])
         else:
             schedule = Path(os.environ.get("KB_RUNTIME_DIR", str(ROOT / "data"))) / "celerybeat"
             celery_app.start(["beat", "--loglevel=INFO", f"--schedule={schedule}", *rest])

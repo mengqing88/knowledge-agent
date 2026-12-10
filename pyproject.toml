@@ -21,6 +21,7 @@ dependencies = [
   "pydantic-settings>=2.7,<3",
   "python-dotenv>=1.0,<2",
   "httpx>=0.28,<1",
+  "cryptography>=46,<51",
   "langgraph>=1.0,<2",
   "langgraph-checkpoint-postgres>=3,<4",
   "llama-index-core>=0.14.25,<0.15",

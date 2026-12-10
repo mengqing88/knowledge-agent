@@ -15,6 +15,10 @@ from copy import deepcopy
 # Fields that carry an evidence id inside model payloads/drafts.
 _ID_FIELDS = {"evidence_id"}
 _ID_LIST_FIELDS = {"evidence_ids"}
+_MODEL_SOURCE_FIELDS = (
+    "quote", "title", "location_label", "retrieved_for_subquestion_ids",
+    "source_kind", "recorded_at", "context_side", "source_order",
+)
 
 
 def build_aliases(sources: list) -> dict[str, str]:
@@ -23,12 +27,14 @@ def build_aliases(sources: list) -> dict[str, str]:
 
 
 def alias_sources(sources: list, aliases: dict[str, str]) -> list:
-    """Return copies of the sources with `id` replaced by its alias."""
+    """Keep model-facing evidence separate from navigation and storage metadata."""
     out = []
     for item in sources:
-        copy = dict(item)
-        copy["id"] = aliases.get(item["id"], item["id"])
-        out.append(copy)
+        view = {"id": aliases[item["id"]]}
+        view.update({key: item[key] for key in _MODEL_SOURCE_FIELDS if key in item})
+        if item.get("context_for") in aliases:
+            view["context_for"] = aliases[item["context_for"]]
+        out.append(view)
     return out
 
 

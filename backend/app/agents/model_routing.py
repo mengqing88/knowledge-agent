@@ -1,6 +1,6 @@
 """Explicit role routes; credentials are environment references, never frozen secrets."""
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -34,11 +34,13 @@ class ModelRoute(BaseModel):
 class ResolvedRoute:
     model: str
     base_url: str
-    api_key: str
+    api_key: str = field(repr=False)
     api_style: str
 
 
 def resolve_route(settings, role):
+    if settings.personal_chat and (role != "Reranker" or settings.reranker_backend != "rerank_api"):
+        return settings.personal_chat
     route = settings.role_model_routes.get(role)
     if route is None:
         return ResolvedRoute(settings.model, settings.chat_base_url, settings.chat_api_key, settings.chat_api_style)
@@ -51,7 +53,8 @@ def resolve_route(settings, role):
 
 
 def route_manifest(settings):
-    return {role: route.model_dump() for role, route in sorted(settings.role_model_routes.items())}
+    return {role: route.model_dump() for role, route in sorted(settings.role_model_routes.items())
+            if not settings.personal_chat or (role == "Reranker" and settings.reranker_backend == "rerank_api")}
 
 
 def role_model(config, role):

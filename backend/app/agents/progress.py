@@ -28,5 +28,7 @@ def progress_event(event):
                (key in ENUMS and isinstance(value, str) and value in ENUMS[key])}
     if event.kind in MESSAGES:
         payload["message"] = MESSAGES[event.kind]
+    if event.kind == "provider_http" and event.payload.get("phase") in ("quota_wait", "quota_reserved"):
+        payload["phase"] = event.payload["phase"]
     return {"seq": event.seq, "kind": event.kind, "attempt": event.attempt,
             "payload": payload, "created_at": event.created_at.isoformat()}

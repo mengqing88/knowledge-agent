@@ -45,7 +45,7 @@ if ($AgentUpgrades) {
     foreach ($upgradeSetting in $upgradeProfile.PSObject.Properties) {
         [Environment]::SetEnvironmentVariable($upgradeSetting.Name, [string]$upgradeSetting.Value, 'Process')
     }
-    Write-Host '启用查询改写、项目只读日志 MCP、角色模型和 Redis 共享配额；30 RPM/200000 TPM 是本地保守策略，不代表供应商实际限额。'
+    Write-Host "启用查询改写、项目只读日志 MCP、角色模型和 Redis 共享配额。项目限额为 $($upgradeProfile.PROVIDER_QUOTA_RPM) RPM 和 $($upgradeProfile.PROVIDER_QUOTA_TPM) 估算 TPM。"
 }
 & $pythonPath -X utf8 scripts/manage.py migrate
 if ($LASTEXITCODE -ne 0) { throw '迁移失败，未启动应用。' }

@@ -56,6 +56,16 @@ class User(Identity, Base):
     disabled: Mapped[bool] = mapped_column(default=False, server_default="false")
 
 
+class PersonalModel(Base):
+    __tablename__ = "personal_models"
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    revision: Mapped[str] = mapped_column(String(40))
+    base_url: Mapped[str] = mapped_column(String(512))
+    model: Mapped[str] = mapped_column(String(200))
+    encrypted_key: Mapped[str] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column()
+
+
 class LoginSession(Identity, Base):
     __tablename__ = "login_sessions"
     token_hash: Mapped[str] = mapped_column(String(64), unique=True)

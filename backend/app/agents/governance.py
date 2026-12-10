@@ -8,6 +8,7 @@ from sqlalchemy import select
 from app.agents.model_routing import role_rates, route_manifest
 from app.agents.prompts import (
     ANALYST,
+    ANALYST_FOCUSED_RETRY,
     CONTEXT_GUIDANCE,
     EVIDENCE_GATE,
     PLANNER,
@@ -59,11 +60,15 @@ def estimate_tokens(value):
 
 def provider_identity(settings):
     # A base URL may contain embedded credentials. Store only its identity hash.
-    return digest({name: getattr(settings, name) for name in (
+    identity = {name: getattr(settings, name) for name in (
         "chat_base_url", "embedding_base_url", "model", "embedding_model", "chat_api_style",
         "embedding_dimensions", "embedding_revision", "vector_store", "milvus_uri",
-        "milvus_db_name", "milvus_collection_prefix", "milvus_index_type", "provider_quota_redis_url")} |
-        {"role_model_routes": route_manifest(settings), "chat_json_schema_enabled": settings.chat_json_schema_enabled})
+        "milvus_db_name", "milvus_collection_prefix", "milvus_index_type", "provider_quota_redis_url")}
+    identity.update(role_model_routes=route_manifest(settings),
+                    chat_json_schema_enabled=settings.chat_json_schema_enabled)
+    if settings.personal_chat:
+        identity["personal_chat_base_url"] = settings.personal_chat.base_url
+    return digest(identity)
 
 
 def code_identity():
@@ -84,14 +89,14 @@ def environment_identity():
 
 
 def freeze_execution(settings, snapshot, question, context, memory_context=None, replay_of=None,
-                     conversation_summary="", questions_to_compress=None):
+                     conversation_summary="", questions_to_compress=None, personal_model_revision=None):
     from app.agents.workflow_tools import scope_identity
     packages, locks = environment_identity()
     code = code_identity()
     prompts = {}
-    for role, (prompt, schema) in ROLES.items():
+    for role, (prompt, schema) in {**ROLES, "AnalystFocusedRetry": (ANALYST_FOCUSED_RETRY, Analysis)}.items():
         if (settings.retrieval_strategy == "facet_context" and settings.facet_neighbor_mode == "conditional"
-                and role in {"Analyst", "EvidenceGate", "Verifier"}):
+                and role in {"Analyst", "AnalystFocusedRetry", "EvidenceGate", "Verifier"}):
             prompt = f"{prompt}\n{CONTEXT_GUIDANCE}"
         prompts[role] = {"text": prompt, "sha256": digest(prompt), "schema": schema.model_json_schema()}
     frozen = {"version": "workflow-v6-rolling-question-history", **{k: getattr(settings, k) for k in PUBLIC_SETTINGS},
@@ -112,6 +117,9 @@ def freeze_execution(settings, snapshot, question, context, memory_context=None,
               "replay_of": replay_of,
               "model_version": "provider_alias_only",
               "rebuild_status": "hashes_only_no_source_or_image_archive"}
+    if personal_model_revision:
+        frozen["personal_model_revision"] = personal_model_revision
+        frozen["credentials"]["chat"] = "personal_model"
     if settings.retrieval_strategy == "facet_context":
         from app.knowledge.local_reranker import local_model_identity
         frozen["retrieval_model_identity"] = local_model_identity(frozen)

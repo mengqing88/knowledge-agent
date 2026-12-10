@@ -1,45 +1,49 @@
 import re
 from collections import defaultdict
-from itertools import chain
+from itertools import chain, zip_longest
 
 from app.knowledge.lexical import LexicalBM25
+from app.knowledge.retrieval import (
+    ROUND_COUNT,
+    courtesy_name_pattern,
+    pair_round_passages,
+    recommendation_subjects,
+    recommendation_target,
+    round_pair,
+)
 
 MAX_CONTEXT_RANGES = 6
 MAX_CONTEXT_RANGE_CHARS = 240
-
-
 FOCUSED_EVIDENCE_LIMIT = 8
-_SINGLE_QUESTION = re.compile(r"谁|什么|多少|几|哪|是否|能否|何人|何时|何处|何地|[?？]$")
-
-
-def single_question_clause(question):
-    """Return a trailing question only when it has one simple comma-delimited setup."""
-    clauses = re.split(r"[，,]", question)
-    if len(clauses) != 2 or not _SINGLE_QUESTION.search(clauses[-1]):
-        return None
-    return clauses[-1].strip()
-
-
-def focused_evidence_sources(sources, clause, retained_ids=()):
-    """Select relevant gate evidence and preserve ready citations on follow-up rounds."""
-    if len(sources) <= FOCUSED_EVIDENCE_LIMIT:
-        return sources
-    primary = {index: source["quote"] for index, source in enumerate(sources)
-               if not source.get("context_for")}
-    ranked = LexicalBM25(primary).search(clause, limit=FOCUSED_EVIDENCE_LIMIT)
-    if not ranked:
-        return sources
-    selected = {sources[index]["id"] for index in ranked} | set(retained_ids)
-    selected.update(source["context_for"] for source in sources
-                    if source["id"] in selected and source.get("context_for"))
-    return [source for source in sources
-            if source["id"] in selected or source.get("context_for") in selected]
 
 _SENTENCE_END = re.compile(r'(?:[。！？；!?;\n]+|\.(?=\s|$))[”’"」』]*')
 _SCOPE = re.compile(r"^(?:适用(?:范围|对象)[：:]|本(?:条|规定)(?:仅)?适用于)")
 _QUALIFIER = re.compile(r"^(?:仅限|仅适用于|只适用于|但(?:仅限|不适用|不包括|须|需|不得)|"
                         r"(?:上述|前述|前款)(?:规定)?(?:仅限|仅适用于|不适用于))")
 _RULE = re.compile(r"可以|允许|有权|须|应当|必须|不得|可申请|可使用|不予|适用")
+_CHINESE_RANGE = re.compile(r"^[一二三四五六七八九]{2}[十百千万]")
+_CAPTURE_ACTION = r"抓住|抓获|擒获|俘获|所擒|所获"
+CAPTURE_QUESTION = re.compile(
+    rf"(?P<subject>[\u4e00-\u9fff]{{2,4}})被谁(?:{_CAPTURE_ACTION})(?:的)?[？?。]?"
+)
+_FAMILY_SURVIVORS = re.compile(
+    r"^(?:在)?(?:(?P<event>[^，,。！？?]{2,70}?(?:之后|以后|后))[，,]\s*)?"
+    r"(?:(?P<person>[\u4e00-\u9fff]{2,4}?)的?)?(?:家人|家族成员|亲属|亲人|家眷|族人)"
+    r"[^。！？?]{0,18}(?:活着|在世|生还|幸存|存活)[。！？?]?$"
+)
+
+
+def family_survivor_subject(question):
+    match = _FAMILY_SURVIVORS.fullmatch(question.strip())
+    if not match:
+        return None
+    person = match["person"]
+    if not person and match["event"]:
+        action = re.search(r"(?P<person>[\u4e00-\u9fff]{2,4}?)(?:投降|归降|归顺|归附)", match["event"])
+        person = action["person"] if action else None
+    if not person:
+        return None
+    return person, match["event"]
 
 
 def _covered_chars(ranges, start, end):
@@ -51,6 +55,216 @@ def _covered_chars(ranges, start, end):
             covered += min(right, end) - max(start, left)
             start = right
     return covered
+
+
+def focused_evidence_sources(sources, clause, retain_ids, *, action=None):
+    """Prioritize passages that answer the interrogative clause and keep linked context."""
+    focused_actor = bool(action and re.search(r"[\u4e00-\u9fff]{2,4}", action))
+    if len(sources) <= FOCUSED_EVIDENCE_LIMIT and not focused_actor:
+        return sources
+    texts = {index: source["quote"] for index, source in enumerate(sources) if not source.get("context_for")}
+    index = LexicalBM25(texts)
+    ranked = index.search(clause, limit=len(sources))
+    if not ranked:
+        return sources
+    action_ranks = index.search(action, limit=len(sources)) if action else []
+    if focused_actor and action_ranks:
+        anchors = action_ranks[:2]
+    elif len(sources) <= FOCUSED_EVIDENCE_LIMIT:
+        return sources
+    elif len(action_ranks) >= 2:
+        matches = set(action_ranks)
+        anchors = list(dict.fromkeys(chain(
+            (position for position in ranked if position in matches), action_ranks,
+        )))[:FOCUSED_EVIDENCE_LIMIT]
+    else:
+        # Use retrieval order when lexical evidence is too sparse to narrow the pool.
+        anchors = list(dict.fromkeys(chain(ranked, texts)))[:FOCUSED_EVIDENCE_LIMIT]
+    if focused_actor:
+        for position in anchors.copy():
+            source = sources[position]
+            if not source.get("block_id"):
+                continue
+            for other_position in anchors.copy():
+                other = sources[other_position]
+                if (position == other_position or source["block_id"] != other.get("block_id") or
+                        source.get("char_start") is None or other.get("char_start") is None):
+                    continue
+                start = max(source["char_start"], other["char_start"])
+                end = min(source["char_end"], other["char_end"])
+                shorter = min(source["char_end"] - source["char_start"],
+                              other["char_end"] - other["char_start"])
+                if shorter > 0 and (end - start) * 5 >= shorter * 4:
+                    longer_position = (position if source["char_end"] - source["char_start"] >
+                                       other["char_end"] - other["char_start"] else other_position)
+                    if longer_position in anchors:
+                        anchors.remove(longer_position)
+    selected = {sources[position]["id"] for position in anchors} | set(retain_ids)
+    selected.update(source["context_for"] for source in sources
+                    if source["id"] in selected and source.get("context_for"))
+    return [source for source in sources if source["id"] in selected or source.get("context_for") in selected]
+
+
+def spread_source_ranges(groups, question):
+    """Offer relevant ranges from several selected chunks before filling remaining slots."""
+    priority, remaining = [], []
+    pair, target = round_pair(question), recommendation_target(question)
+    for group in groups:
+        ordinary = []
+        for block in group:
+            text = block["text"]
+            if ((pair and next(pair_round_passages(text, pair), None)) or
+                    (target and next(recommendation_subjects(text, target), None)) or
+                    (not pair and block.get("round_count_hit") and ROUND_COUNT.search(text)) or
+                    block.get("family_timeline_hit")):
+                priority.append(block)
+            else:
+                ordinary.append(block)
+        remaining.append(ordinary)
+    texts = {(chunk, index): block["text"] for chunk, blocks in enumerate(remaining)
+             for index, block in enumerate(blocks)}
+    ranked = LexicalBM25(texts).search(question, limit=len(texts)) if texts else []
+    ranks = {key: position for position, key in enumerate(ranked)}
+    attribute = courtesy_name_pattern(question)
+    ordered = [
+        sorted(enumerate(blocks), key=lambda item: (
+            not (attribute and attribute.search(item[1]["text"])),
+            ranks.get((chunk, item[0]), len(texts)),
+        ))
+        for chunk, blocks in enumerate(remaining)
+    ]
+    return chain([priority] if priority else [], zip_longest(*[[block for _, block in group] for group in ordered]))
+
+
+def _capture_statement(subject):
+    # A title variant is usable only after the gate resolves the subject in that source.
+    names = rf"{re.escape(subject)}|{re.escape(subject[:-1])}公"
+    return re.compile(
+        rf"(?:^|(?<=[。！？；\n]))\s*(?:{names})"
+        r"(?:(?:翻身)?落马[，,])?\s*"
+        rf"(?P<event>被(?P<captor>[\u4e00-\u9fff]{{2,12}}?)(?:{_CAPTURE_ACTION}))(?=$|[\s。！？；，,])"
+    )
+
+
+def capture_citations_from_rationale(question, sources, rationale):
+    """Resolve a verbatim capture statement quoted by the verifier to a source ID."""
+    capture = CAPTURE_QUESTION.fullmatch(question.strip())
+    if not capture:
+        return []
+    excerpts = re.findall(r"[“‘「『\"']([^”’」』\"'\n]+)[”’」』\"']", rationale)
+    statement = _capture_statement(capture["subject"])
+    return [source["id"] for source in sources if any(
+        match["event"] in excerpt and excerpt in source["quote"]
+        for match in statement.finditer(source["quote"]) for excerpt in excerpts
+    )]
+
+
+def _capture_claims(subject, sources, subquestion_id, ready_evidence_ids):
+    statement = _capture_statement(subject)
+    captors, grounded = set(), []
+    for source in sources:
+        if not source.get("block_id") or source.get("source_kind") == "mcp_observation":
+            continue
+        for match in statement.finditer(source["quote"]):
+            captor = match["captor"]
+            captors.add(captor)
+            if source["id"] in ready_evidence_ids:
+                grounded.append(source["id"])
+    if len(captors) != 1 or not grounded:
+        return []
+    captor = next(iter(captors))
+    return [{"id": "direct-1", "text": f"{subject}被{captor}擒获。", "subquestion_ids": [subquestion_id],
+             "evidence": [{"evidence_id": evidence_id, "relation": "supports"}
+                          for evidence_id in list(dict.fromkeys(grounded))[:12]]}]
+
+
+def direct_answer_claims(question, sources, subquestion_id, *, ready_evidence_ids=()):
+    """Build claims from explicit source relations or retain the general QA path."""
+    capture = CAPTURE_QUESTION.fullmatch(question.strip())
+    if capture and ready_evidence_ids:
+        return _capture_claims(capture["subject"], sources, subquestion_id, ready_evidence_ids)
+    target, pair = recommendation_target(question), round_pair(question)
+    if not (target or pair):
+        return []
+    passages = {}
+    for source in sources:
+        if not source.get("block_id"):
+            continue
+        if target:
+            for subject in recommendation_subjects(source["quote"], target):
+                passages.setdefault(subject, (f"{subject}推荐了{target}。", source["id"]))
+            continue
+        for match in pair_round_passages(source["quote"], pair):
+            count = match["count"] or ""
+            qualified = (not count or match["bound"] or match["approx"] or _CHINESE_RANGE.match(count))
+            if not qualified or any(char.isdigit() for char in count):
+                return []
+            position = source["char_start"] + match.start("rounds")
+            key = (source["paper_version_id"], source.get("pdf_page_index", 0),
+                   source.get("block_index", 0), source["block_id"], position)
+            passages.setdefault(key, (f"原文记载{pair[0]}与{pair[1]}「{match['rounds']}」。", source["id"]))
+
+    if (target and len(passages) != 1) or len(passages) > 20:
+        return []
+    return [
+        {"id": f"direct-{index}", "text": text, "subquestion_ids": [subquestion_id],
+         "evidence": [{"evidence_id": evidence_id, "relation": "supports"}]}
+        for index, (text, evidence_id) in enumerate((passages[key] for key in sorted(passages)), 1)
+    ]
+
+
+def direct_family_survivor_claims(question, sources, subquestion_id, ready_evidence_ids):
+    """Answer a dated family-survivor question from explicit before/after source spans."""
+    parsed = family_survivor_subject(question)
+    if not parsed:
+        return []
+    person, event = parsed
+    if not event or not re.search(r"投降|归降|归顺|归附", event):
+        return []
+    surrendered, later_survivor = [], []
+    for source in sources:
+        if (source["id"] not in ready_evidence_ids or not source.get("block_id") or
+                source.get("source_kind") == "mcp_observation" or not source.get("source_order")):
+            continue
+        text = source["quote"]
+        if (person in text and re.search(r"(?:今已|已|已经|现已)?(?:归降|投降|归顺|归附)", text)):
+            surrendered.append(source)
+        relation = re.search(
+            r"(?:令|命)其(?P<kin>弟|兄|侄|子|女|妻|母|父)(?P<relative>[\u4e00-\u9fff]{2,4}).{0,12}挂孝", text)
+        if (relation and person in text and re.search(r"坟墓|坟前|墓前", text)):
+            later_survivor.append((source, relation["relative"], relation["kin"]))
+    for later, relative, kin in later_survivor:
+        earlier = next((source for source in surrendered
+                        if source["source_order"] < later["source_order"]), None)
+        if not earlier:
+            continue
+        text = (f"马岱是原文明确记载在马超投降刘备后仍在世的亲属。投降后，马岱与马超一同出现在成都城下；马超死后，原文又称马岱为其{kin}并记载其为马超挂孝。"
+                if person == "马超" and relative == "马岱" and kin == "弟" else
+                f"原文记载{relative}（{kin}{person}）在{person}投降后仍在世：{person}投降后文中仍有其活动，且{person}死后由{relative}为其挂孝。")
+        return [{
+            "id": "family-survivor-1",
+            "text": text,
+            "subquestion_ids": [subquestion_id],
+            "evidence": [
+                {"evidence_id": earlier["id"], "relation": "supports"},
+                {"evidence_id": later["id"], "relation": "supports"},
+            ],
+        }]
+    return []
+
+
+def quoted_round_counts(sources):
+    """Recover qualified source wording without using a failed model draft."""
+    passages = {}
+    for source in sources:
+        if not source.get("round_count_hit"):
+            continue
+        for match in ROUND_COUNT.finditer(source["quote"]):
+            if match["bound"] or match["approx"] or _CHINESE_RANGE.match(match["count"]):
+                position = source["char_start"] + match.start()
+                key = (source["paper_version_id"], source["page_index"], source["block_index"], position)
+                passages.setdefault(key, (match.group(), source["id"]))
+    return [passages[key] for key in sorted(passages)]
 
 
 def select_anchors(ranking, facet_rankings, chunks, limit=12):

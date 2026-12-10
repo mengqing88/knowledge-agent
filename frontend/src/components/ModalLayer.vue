@@ -5,10 +5,11 @@ import AnswerImpactPanel from './AnswerImpactPanel.vue'
 import CodeRepairPanel from './CodeRepairPanel.vue'
 import ServiceMetricsPanel from './ServiceMetricsPanel.vue'
 import RetentionPanel from './RetentionPanel.vue'
+import PersonalModelPanel from './PersonalModelPanel.vue'
 import type { Member, PaperVersion, Role } from '../types/index'
 
 type ModalKind = 'corpus' | 'rename-corpus' | 'upload' | 'edit' | 'members' | 'delete' |
-  'evaluation' | 'answer-impacts' | 'service-metrics' | 'code-repair' | 'retention' | null
+  'evaluation' | 'answer-impacts' | 'service-metrics' | 'code-repair' | 'retention' | 'personal-model' | null
 
 // The parent owns every mutation and its recovery logic. This layer only owns
 // which dialog is open and forwards the form submissions.
@@ -39,6 +40,7 @@ const emit = defineEmits<{
   removeMember: [member: Member]
   addMember: []
   downloadTemplate: []
+  sessionExpired: [error: unknown]
 }>()
 
 // Escape must work even when focus sits outside the overlay (a native select
@@ -94,6 +96,7 @@ onUnmounted(() => document.removeEventListener('keydown', onDocumentKeydown))
     <template v-else-if="modal === 'service-metrics'"><ServiceMetricsPanel :corpus-id="corpusId" @close="modal = null" /></template>
     <template v-else-if="modal === 'code-repair'"><CodeRepairPanel @close="modal = null" /></template>
     <template v-else-if="modal === 'retention'"><RetentionPanel :corpus-id="corpusId" @close="modal = null" /></template>
+    <PersonalModelPanel v-else-if="modal === 'personal-model'" @session-expired="emit('sessionExpired', $event)" />
     <p v-if="error" class="form-error" role="alert">{{ error }}</p>
   </section></div>
 </template>

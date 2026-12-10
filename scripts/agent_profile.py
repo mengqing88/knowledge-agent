@@ -11,7 +11,9 @@ from app.core.config import Settings  # noqa: E402
 def profile(settings):
     return {
         "QUERY_REWRITE_ENABLED": "true", "WORKFLOW_MCP_ENABLED": "true", "PROJECT_LOGS_MCP_ENABLED": "true",
-        "PROVIDER_QUOTA_ENABLED": "true", "PROVIDER_QUOTA_RPM": "30", "PROVIDER_QUOTA_TPM": "200000",
+        "PROVIDER_QUOTA_ENABLED": "true",
+        "PROVIDER_QUOTA_RPM": str(settings.provider_quota_rpm),
+        "PROVIDER_QUOTA_TPM": str(settings.provider_quota_tpm),
         "ROLE_MODEL_ROUTES": json.dumps({
             "Planner": {"model": "qwen3.8-flash"}, "ToolRouter": {"model": "qwen3.8-flash"},
             "Reranker": {"model": "Qwen/Qwen3-Reranker-0.6B", "base_url": settings.embedding_base_url,

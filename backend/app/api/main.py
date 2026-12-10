@@ -17,6 +17,8 @@ from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, File, Form, Header, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import and_, func, or_, select, text
@@ -57,6 +59,7 @@ from app.core.schemas import (
     CorpusCreate,
     DocumentUpdate,
     ReviewCreate,
+    RunBatchCreate,
     RunCreate,
     SnapshotCreate,
 )
@@ -72,6 +75,7 @@ from app.jobs.services import (
     owned_version,
     published_answer_data,
     run_data,
+    run_statuses,
     version_data,
 )
 from app.knowledge import impact as impact_module
@@ -96,6 +100,15 @@ DB = Annotated[DBSession, Depends(get_db)]
 async def domain_error(_request, exc):
     return JSONResponse({"detail": str(exc), "code": exc.code}, status_code=exc.status,
                         headers={"Retry-After": "3"} if exc.status == 429 else None)
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_error(request, exc):
+    if request.url.path == "/api/auth/me/chat-model":
+        # FastAPI's default validation errors include the submitted field values.
+        return JSONResponse({"detail": "请检查 API 地址、密钥和模型名的格式"}, status_code=422,
+                            headers={"Cache-Control": "no-store"})
+    return await request_validation_exception_handler(request, exc)
 
 
 @app.exception_handler(SQLAlchemyError)
@@ -558,6 +571,35 @@ def snapshot_capacity_preview(corpus_id: str, body: SnapshotCreate, user: Curren
 def ask(body: RunCreate, user: CurrentUser, db: DB, idempotency_key: Annotated[str, Header(min_length=8, max_length=128)]):
     run = create_run(db, body, idempotency_key, user.id, settings)
     return run_data(db, run, user.id)
+
+
+@app.post("/api/question-runs/batch", status_code=202)
+def ask_batch(body: RunBatchCreate, user: CurrentUser, db: DB,
+              idempotency_key: Annotated[str, Header(min_length=8, max_length=128)]):
+    """Queue independent runs over one snapshot with per-question admission and idempotency."""
+    results = []
+    for index, question in enumerate(body.questions):
+        key = f"{idempotency_key}#{index}"
+        try:
+            # create_run commits each run on its own, so successes stand even if a
+            # later question is rejected. Failure paths raise before any row is added.
+            run = create_run(db, RunCreate(snapshot_id=body.snapshot_id, question=question, mode=body.mode),
+                             key, user.id, settings)
+            results.append({"index": index, "question": question, "run": run_data(db, run, user.id)})
+        except DomainError as exc:
+            db.rollback()
+            results.append({"index": index, "question": question, "error": {"status": exc.status,
+                                                                            "code": exc.code,
+                                                                            "message": str(exc)}})
+    return {"snapshot_id": body.snapshot_id, "results": results}
+
+
+@app.get("/api/snapshots/{snapshot_id}/question-runs/status")
+def batch_status(snapshot_id: str, user: CurrentUser, db: DB, ids: Annotated[list[str], Query(min_length=1, max_length=10)]):
+    owned(db, Snapshot, snapshot_id, user.id)
+    runs = db.scalars(select(QuestionRun).where(QuestionRun.snapshot_id == snapshot_id,
+                     QuestionRun.owner_id == user.id, QuestionRun.id.in_(ids))).all()
+    return run_statuses(db, runs)
 
 
 @app.get("/api/corpora/{corpus_id}/question-runs")

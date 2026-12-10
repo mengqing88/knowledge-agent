@@ -61,20 +61,26 @@ services:
       # Shared provider quota must reach the compose redis service, not the
       # container's own 127.0.0.1 (the config.py default is a host-side address).
       PROVIDER_QUOTA_REDIS_URL: redis://redis:6379/0
+      PROVIDER_QUOTA_RPM: ${PROVIDER_QUOTA_RPM:-60}
+      PROVIDER_QUOTA_TPM: ${PROVIDER_QUOTA_TPM:-400000}
       TASK_BACKEND: celery
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
       CHAT_BASE_URL: ${CHAT_BASE_URL:-}
       CHAT_API_KEY: ${CHAT_API_KEY:-}
       CHAT_API_STYLE: ${CHAT_API_STYLE:-responses}
       CHAT_JSON_SCHEMA_ENABLED: ${CHAT_JSON_SCHEMA_ENABLED:-false}
-      MODEL: ${MODEL:-}
+      MODEL: ${MODEL:-qwen3:14b}
       EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
       EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
       EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-0}
       RETRIEVAL_STRATEGY: ${RETRIEVAL_STRATEGY:-facet_context}
-      MODEL_TIMEOUT_SECONDS: ${MODEL_TIMEOUT_SECONDS:-45}
-      MAX_RUN_SECONDS: ${MAX_RUN_SECONDS:-240}
+      MODEL_TIMEOUT_SECONDS: ${MODEL_TIMEOUT_SECONDS:-300}
+      MAX_MODEL_CALLS: ${MAX_MODEL_CALLS:-20}
+      MAX_RUN_SECONDS: ${MAX_RUN_SECONDS:-600}
+      MAX_PENDING_JOBS: ${MAX_PENDING_JOBS:-40}
+      MAX_PENDING_RUNS_PER_USER: ${MAX_PENDING_RUNS_PER_USER:-10}
+      MAX_RUNNING_JOBS: ${MAX_RUNNING_JOBS:-2}
     volumes:
       - paperqa_files:/data
     depends_on:

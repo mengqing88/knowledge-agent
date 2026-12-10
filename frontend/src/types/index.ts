@@ -1,6 +1,12 @@
 export type Status = 'queued' | 'running' | 'review_pending' | 'rejected' | 'completed' | 'failed' | 'cancelled'
 export type Role = 'admin' | 'editor' | 'reader'
 export interface User { id: string; username: string }
+export interface PersonalModel {
+  base_url: string
+  model: string
+  enabled: boolean
+  has_api_key: boolean
+}
 export interface Member extends User { role: Role; is_owner: boolean }
 export interface Corpus { id: string; name: string; role: Role; created_at: string }
 export interface PaperVersion {
@@ -16,9 +22,17 @@ export interface Evidence {
 export interface Claim { id: string; text: string; conditions: string[]; semantic_verified: boolean; evidence: Array<{evidence_id: string; relation: string}> }
 export interface Answer { id: string; evidence_status: string; claims: Claim[]; evidence: Evidence[]; gaps: string[]; issues: Array<{type: string; message: string}>; stop_reason: string; clarification?: string; usage: Record<string, number> }
 export interface Degradation { kind: string; round?: number; code?: string; stage?: string; message?: string }
-export interface Run { id: string; request_id: string; is_owner: boolean; corpus_id: string; question: string; snapshot_id: string; status: Status; mode: string; attempt: number; config?: {evidence_gate_enabled?: boolean}; error?: string; answer?: Answer; answer_sha256?: string | null; answer_review?: {decision: string; reason?: string} | null; degradations?: Degradation[]; created_at: string }
+export interface RunStatus { id: string; status: Status; error?: string | null; elapsed_seconds?: number | null }
+export interface Run extends RunStatus { request_id: string; is_owner: boolean; corpus_id: string; question: string; snapshot_id: string; mode: string; attempt: number; config?: {evidence_gate_enabled?: boolean}; answer?: Answer; answer_sha256?: string | null; answer_review?: {decision: string; reason?: string} | null; degradations?: Degradation[]; created_at: string }
 export interface RunEvent { seq: number; kind: string; attempt: number; payload: {message?: string; [key: string]: unknown}; created_at: string }
 export interface HistoryItem {id: string; question: string; status: Status; created_at: string}
+export interface BatchQuestionResult {
+  index: number
+  question: string
+  run?: Run
+  error?: {status: number; code: string; message: string}
+  unavailable?: boolean
+}
 export interface Trace {request_id: string; nodes: Array<{node: string; seconds: number; error?: string}>; retrievals: Array<{round: number; query: string; rankings: Array<{chunk_id: string; title: string; score: number}>}>; followup_count: number; error?: string}
 export interface Health {database: string; execution: string; diagnostic_mode: boolean; code_repair?: boolean}
 export interface RetentionCategory {count: number; bytes?: number; oldest?: string | null}
