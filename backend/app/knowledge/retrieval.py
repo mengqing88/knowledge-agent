@@ -11,7 +11,7 @@ from app.knowledge.lexical import scoped_bm25
 from app.knowledge.llama_rag import ProviderEmbedding, retrieve_revision
 
 COURTESY_NAME_QUESTION = re.compile(
-    r"(?:请问\s*)?(?P<name>[\u4e00-\u9fff]{2,4}?)(?:的)?字(?:是)?(?:什么|甚么|为何|为啥)[？?。]?"
+    r"(?:请问\s*)?(?P<name>[\u4e00-\u9fff]{2,8}?)(?:的)?字(?:是)?(?:什么|甚么|为何|为啥)[？?。]?"
 )
 _NAME_SEPARATOR = r"\s*[,，、]?\s*"
 _NAME_INTRODUCTION = re.compile(
@@ -131,7 +131,7 @@ def courtesy_name_pattern(query):
         rf"姓\s*{name[:split]}{_NAME_SEPARATOR}名\s*{name[split:]}"
         for split in range(1, min(2, len(name) - 1) + 1)
     ]
-    return re.compile(rf"(?:{'|'.join([name, *introductions])}){_NAME_SEPARATOR}字\s*[\u4e00-\u9fff]")
+    return re.compile(rf"(?:{'|'.join([name, *introductions])}){_NAME_SEPARATOR}字\s*[\u4e00-\u9fff]{{1,4}}")
 
 
 def scoped_courtesy_names(query, texts, guard=None):
@@ -149,6 +149,11 @@ def scoped_courtesy_names(query, texts, guard=None):
 
 def alias_expansion(query, aliases):
     terms = sorted({term for names in aliases.values() for term in names if term not in query})[:6]
+    # Add period vocabulary to sparse recall only in a matched historical-name context.
+    if terms:
+        variants = {"胡须": "髯", "胡子": "髯", "包住": "裹", "包裹": "裹",
+                    "春天": "春月", "夏天": "夏月", "秋天": "秋月", "冬天": "冬月"}
+        terms.extend(dict.fromkeys(v for k, v in variants.items() if k in query and v not in query))
     return " ".join([query, *terms])
 
 
@@ -210,6 +215,20 @@ def direct_round_hits(aliases, rows, limit, guard=None, *, pair=None):
     ), limit, guard)
 
 
+def contrast_search(query):
+    """Match modern 用…用什么 questions to parallel 以…以 clauses in the source."""
+    match = re.search(
+        r"(?P<actor>[\u4e00-\u9fff])(?:用|以)(?P<term>[\u4e00-\u9fff]{1,4})[，,；;]"
+        r"(?:而|那)?(?:他|我|自己|本人|[\u4e00-\u9fff]{2,4})(?:自己)?(?:则)?(?:用|以)(?:什么|何物|何)[？?。]?$",
+        query.strip(),
+    )
+    if not match:
+        return None
+    return match["term"], re.compile(
+        rf"{match['actor']}[以用]{match['term']}[，,；;]\s*(?:吾|我|余|予|某)(?:则)?[以用][\u4e00-\u9fff]"
+    )
+
+
 def matching_hits(rows, matches, limit, guard=None):
     hits = []
     for number, (chunk_id, text) in enumerate(rows):
@@ -230,6 +249,14 @@ def hybrid_search(db, snapshot: Snapshot, query: str, provider, embedding_model:
                                                       expected_index_config, vector_store, **lexical_options)
     rankings = [keyword] if degradation else [keyword, semantic]
     fused = rrf(rankings)
+    # A chunk ranked first by BM25 can lose to every result common to both
+    # routes. Preserve that single lexical lead before applying the cutoff.
+    if lexical_options.get("lexical_backend") == "ngram_bm25" and keyword and semantic and limit >= 4:
+        lead = next(hit for hit in fused if hit["chunk_id"] == keyword[0])
+        if lead not in fused[:limit]:
+            lead["ranks"]["lexical_rescue"] = 1
+            lead["score"] += 1 / 61
+            fused.sort(key=lambda hit: (-hit["score"], hit["chunk_id"]))
     attribute = courtesy_name_pattern(query)
     target = recommendation_target(query)
     direct_ids = []
@@ -256,6 +283,13 @@ def hybrid_search(db, snapshot: Snapshot, query: str, provider, embedding_model:
             scope, Chunk.text.contains("合")).order_by(Chunk.id).execution_options(yield_per=64))
         direct_ids = direct_round_hits(aliases, candidates, min(6, limit), guard, pair=round_pair(query))
         route = "round_count"
+    elif contrast := contrast_search(query):
+        term, pattern = contrast
+        candidates = db.execute(select(Chunk.id, Chunk.text).where(
+            scope, Chunk.text.contains(term),
+        ).order_by(Chunk.id).execution_options(yield_per=64))
+        direct_ids = matching_hits(candidates, pattern.search, min(3, limit), guard)
+        route = "parallel_contrast"
     if direct_ids:
         score = fused[0]["score"] if fused else 0.
         direct = [{"chunk_id": key, "score": score + 1 / (60 + rank),

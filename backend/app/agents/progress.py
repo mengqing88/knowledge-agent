@@ -1,6 +1,8 @@
 """Public progress is a projection of the audit log, never a draft answer."""
 
 MESSAGES = {
+    "stage_deferred": "已保留当前进度，等待模型服务恢复",
+    "stage_resumed": "已恢复任务，继续处理未完成的步骤",
     "query_rewritten": "检索表达已整理", "tool_started": "正在查询授权工具",
     "tool_finished": "工具查询结束", "tools_completed": "外部查询阶段完成",
     "queued": "问题已排队", "started": "开始处理", "planner": "问题规划已完成",

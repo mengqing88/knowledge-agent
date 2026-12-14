@@ -24,6 +24,7 @@ from app.knowledge.retrieval import (
     alias_expansion,
     asks_round_count,
     collapse_duplicate_hits,
+    contrast_search,
     courtesy_name_pattern,
     direct_round_hits,
     matching_hits,
@@ -190,7 +191,9 @@ def scoped_context(db, snapshot, embedding_model, expected_index_config, config,
         raise ProviderError("索引尚未迁入 Milvus，请先运行 migrate-vectors", "vector_store_config")
     max_chunks, max_chars = config["lexical_max_chunks"], config["lexical_max_chars"]
     conditional = config.get("facet_neighbor_mode") == "conditional"
-    key = ("facet_context", db.get_bind(), tuple(sorted(members)), max_chunks, max_chars, conditional)
+    key = ("facet_context", db.get_bind(), snapshot.corpus_id, snapshot.owner_id,
+           tuple(sorted((i, m["paper_version_id"], m["parse_revision_id"]) for i, m in members.items())),
+           embedding_model, expected_index_config, config.get("provider_identity"), max_chunks, max_chars, conditional)
     guard()
     value = cache.get(key)
     if value is None:
@@ -277,6 +280,9 @@ def context_search(db, snapshot, query, provider, embedding_model, expected_inde
         direct = matching_hits(rows, lambda text: next(recommendation_subjects(text, target), None), 3, guard)
     elif rounds:
         direct = direct_round_hits(aliases, rows, 6, guard, pair=round_pair(query))
+    elif contrast := contrast_search(query):
+        _, pattern = contrast
+        direct = matching_hits(rows, pattern.search, 3, guard)
     alias_query = alias_expansion(query, aliases)
     routes, combined, lexical_queries = expanded_rankings(
         ranker, query, dense, snapshot.corpus_id, config, alias_query, query_variants)

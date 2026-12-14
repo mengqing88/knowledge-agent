@@ -31,6 +31,8 @@ def execute_next():
 
     job = claim_job(Session, settings)
     if not job:
+        from app.knowledge.evolution import idle_inspection
+        idle_inspection(Session)
         return
     cm = (PostgresSaver.from_conn_string(settings.database_url.replace("postgresql+psycopg://", "postgresql://", 1))
           if settings.database_url.startswith("postgresql") else nullcontext(None))

@@ -10,6 +10,8 @@ const emit = defineEmits<{close: []}>()
 
 const metrics = ref<ServiceMetrics | null>(null)
 const days = ref<number>(7)
+const purpose = ref('business')
+const diagnostic = ref('')
 const busy = ref(false), error = ref('')
 const sections = computed(() => metrics.value ? metricSections(metrics.value) : [])
 
@@ -22,7 +24,15 @@ async function action(fn: () => Promise<void>) {
 }
 
 async function load() {
-  metrics.value = await api.serviceMetrics(props.corpusId, days.value)
+  metrics.value = null
+  diagnostic.value = ''
+  metrics.value = await api.serviceMetrics(props.corpusId, days.value, purpose.value)
+}
+
+async function inspect(id: string) {
+  diagnostic.value = ''
+  const run = await api.run(id)
+  diagnostic.value = [run.question, run.error || run.answer_review?.reason || run.status].join(' · ')
 }
 
 function changeDays(event: Event) {
@@ -42,13 +52,24 @@ onMounted(() => {void action(load)})
     </header>
     <p class="metrics-intro">全部数字取自已落库的记录，不做采样也不做估算。没有来源或样本的指标显示为「未采集」或「无数据」，不会当成 0。</p>
     <div class="metrics-toolbar">
-      <label class="metrics-window">统计窗口<select :value="days" aria-label="统计时间窗口" @change="changeDays"><option v-for="option in METRIC_WINDOWS" :key="option" :value="option">近 {{ option }} 天</option></select></label>
+      <label class="metrics-window">任务用途<select v-model="purpose" :disabled="busy" @change="action(load)">
+        <option value="business">业务问答（含修订）</option><option value="revision">修订与边界题</option><option value="retest">我的复测</option>
+      </select></label>
+      <label class="metrics-window">统计窗口<select :value="days" :disabled="busy" aria-label="统计时间窗口" @change="changeDays"><option v-for="option in METRIC_WINDOWS" :key="option" :value="option">近 {{ option }} 天</option></select></label>
       <span v-if="metrics" class="metrics-cutoff">起点 {{ formatTimestamp(metrics.cutoff) }}</span>
       <button class="text-button" :disabled="busy" @click="action(load)"><RefreshCw :size="13" />刷新</button>
     </div>
     <div v-if="error" class="metrics-message metrics-error" role="alert"><CircleAlert :size="15" />{{ error }}</div>
     <div v-if="busy && !metrics" class="metrics-placeholder" role="status"><LoaderCircle class="spin" :size="16" />读取服务指标…</div>
     <div v-else-if="metrics" class="metrics-grid">
+      <section v-if="metrics.anomalies?.length" class="metrics-card">
+        <h3>失败、取消和拒绝 · 最近 50 条</h3>
+        <div v-for="item in metrics.anomalies" :key="item.id">
+          {{ item.status }} · {{ item.id.slice(0, 10) }} · 尝试 {{ item.attempt }} 次
+          <button v-if="item.question" class="text-button" :disabled="busy" @click="action(() => inspect(item.id))">查看我的任务</button>
+        </div>
+        <p v-if="diagnostic">{{ diagnostic }}</p>
+      </section>
       <section v-for="section in sections" :key="section.key" class="metrics-card" :aria-labelledby="`metrics-${section.key}`">
         <h3 :id="`metrics-${section.key}`">{{ section.title }}</h3>
         <dl class="metrics-rows">
@@ -63,6 +84,7 @@ onMounted(() => {void action(load)})
         <p v-if="section.source" class="metrics-source">{{ section.source }}</p>
       </section>
     </div>
+    <small>文档入库始终按全库统计，不受问答用途筛选影响。</small>
   </section>
 </template>
 

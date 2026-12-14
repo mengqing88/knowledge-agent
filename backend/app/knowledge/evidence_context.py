@@ -57,6 +57,104 @@ def _covered_chars(ranges, start, end):
     return covered
 
 
+def _identity_pattern(question):
+    attribute = courtesy_name_pattern(question)
+    if attribute:
+        return re.compile(attribute.pattern + r"(?:[，,](?:又字|后改)[\u4e00-\u9fff]{1,4})?(?=[，,。；：\s]|$)")
+    # Restrict a roster only when a named parent and the complete ordered list
+    # occur together. Never infer missing siblings from nearby names.
+    request = re.search(
+        r"(?P<parent>[\u4e00-\u9fff]{2})(?:带|率|有|的)(?P<count>[两二三四五六七八九])个?儿子"
+        r"[^。！？?]{0,30}(?:长幼|排行|顺序)[^。！？?]{0,12}(?:叫什么|是谁|姓名)[？?。]?$", question)
+    if not request:
+        return None
+    parent = request["parent"]
+    count = request["count"].replace("两", "二")
+    order = "长次三四五六七八九"[:"一二三四五六七八九".index(count) + 1]
+    roster = r"[，,、]".join(rank + r"子(?:名)?[\u4e00-\u9fff]{2,4}" for rank in order)
+    return re.compile(rf"{parent}[^！？\n]{{0,90}}?{parent[-1]}有{count}子[^。！？\n]{{0,40}}?[：:]"
+                      rf"{roster}(?=[。；\s]|$)")
+
+
+def identity_candidates(question, candidates):
+    """Keep all matching records as exact subranges of the original blocks."""
+    pattern = _identity_pattern(question.strip())
+    if not pattern:
+        return candidates
+    focused = []
+    for candidate in candidates:
+        blocks = []
+        for block in candidate["blocks"]:
+            for match in pattern.finditer(block["text"]):
+                start = block["char_start"] + match.start()
+                blocks.append({**block, "text": match.group(), "char_start": start,
+                               "char_end": start + len(match.group())})
+        if blocks:
+            focused.append({**candidate, "blocks": blocks})
+    return focused or candidates
+
+
+def shared_ready_passage(targets, readiness, sources):
+    """Narrow only if every reviewed target identifies the very same passage."""
+    reviews = readiness.get("reviews", [])
+    if (len(targets) < 2 or len(reviews) != len(targets) or readiness.get("gaps")
+            or readiness.get("blocked_ids") or readiness.get("pending_queries")
+            or {r["subquestion_id"] for r in reviews} != {t["id"] for t in targets}
+            or any(r["status"] != "ready" or len(r["evidence_ids"]) != 1 for r in reviews)
+            or len({s.get("paper_version_id") for s in sources}) != 1):
+        return []
+    selected = {r["evidence_ids"][0] for r in reviews}
+    if len(selected) != 1 or not any(s["id"] in selected and s.get("block_id") for s in sources):
+        return []
+    selected.update(s["context_for"] for s in sources if s["id"] in selected and s.get("context_for"))
+    return [s for s in sources if s["id"] in selected or s.get("context_for") in selected]
+
+
+def bind_complete_excerpts(claim, sources):
+    """Repair a cut citation only at the same position in overlapping supplied spans."""
+    by_id = {s["id"]: s for s in sources}
+    for link in claim["evidence"]:
+        key = link["evidence_id"]
+        old = by_id.get(key)
+        if link["relation"] != "supports" or not old or not old.get("block_id"):
+            continue
+        records = [item for item in claim.get("verbatim_numbers", []) if item["evidence_id"] == key]
+        records.extend(f for check in claim.get("numeric_checks", []) for f in check["facts"]
+                       if f["evidence_id"] == key)
+        missing = [item["quote"] for item in records if item["quote"] not in old["quote"]]
+        if not missing:
+            continue
+        matches = []
+        for source in sources:
+            if (source.get("block_id") != old["block_id"]
+                    or source.get("parse_revision_id") != old.get("parse_revision_id")
+                    or source["char_start"] >= old["char_end"] or source["char_end"] <= old["char_end"]
+                    or not all(item["quote"] in source["quote"] for item in records)):
+                continue
+            cut = old["char_end"] - source["char_start"]
+            if any(source["quote"].find(q) < cut < source["quote"].find(q) + len(q)
+                   and source["quote"].count(q) == 1 and len(q) >= 4 for q in missing):
+                matches.append(source["id"])
+        if len(matches) == 1 and not any(e["evidence_id"] == matches[0] for e in claim["evidence"]):
+            for item in [link, *records]:
+                item["evidence_id"] = matches[0]
+
+
+def event_object_sources(question, sources):
+    """Narrow a single location-specific object question only with joint evidence."""
+    match = re.search(
+        r"(?:到|在|至|抵达)(?P<place>[\u4e00-\u9fff]{2,6}?)(?:时|后)?[，,]"
+        r"[^，,。！？?]{1,32}什么(?P<kind>[\u4e00-\u9fff]{1,3})[？?。]?$", question.strip())
+    if not match or len(sources) <= FOCUSED_EVIDENCE_LIMIT:
+        return sources
+    place, kind = match["place"], match["kind"]
+    anchors = {s["id"] for s in sources if s.get("block_id") and not s.get("context_for")
+               and place in s["quote"] and kind in s["quote"].replace(place, "")}
+    if not anchors:
+        return sources
+    return [s for s in sources if s["id"] in anchors or s.get("context_for") in anchors]
+
+
 def focused_evidence_sources(sources, clause, retain_ids, *, action=None):
     """Prioritize passages that answer the interrogative clause and keep linked context."""
     focused_actor = bool(action and re.search(r"[\u4e00-\u9fff]{2,4}", action))

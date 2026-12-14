@@ -37,7 +37,7 @@ def validate_source(db, owner_id, kind, run_id, corpus_id):
     if not corpus or (corpus_id and corpus_id != corpus.id):
         raise DomainError("任务与记忆范围不一致", 409)
     require_role(db, corpus.id, owner_id)
-    if kind == "success" and run.status != "completed":
+    if kind in ("success", "term") and run.status != "completed":
         raise DomainError("成功经验只能关联已完成任务")
     if kind == "failure" and run.status not in ("completed", "failed"):
         raise DomainError("失败经验只能关联已结束任务")
@@ -175,16 +175,16 @@ def freeze_memory_context(db, owner_id, corpus_id, question, snapshot_hash):
         or_(MemoryEntry.expires_at.is_(None), MemoryEntry.expires_at > now()),
         or_(MemoryEntry.corpus_id.is_(None), MemoryEntry.corpus_id == corpus_id),
     ).order_by(MemoryEntry.confirmed_at.desc())
-    # Each class is queried separately, so a large failure collection cannot crowd out successes.
+    # Each class is queried separately, so a large failure collection cannot crowd out terms.
     candidates = []
-    for kind in ("preference", "success", "failure"):
+    for kind in ("preference", "success", "failure", "term"):
         filtered = stmt.where(MemoryEntry.kind == kind)
         if kind != "preference":
             filtered = filtered.where(MemoryEntry.corpus_id == corpus_id, MemoryEntry.scope_sha256 == snapshot_hash)
         candidates.extend(db.scalars(filtered.limit(100)))
     query_words = _words(question)
     preferences = [row for row in candidates if row.kind == "preference"][:4]
-    experiences = {"success": [], "failure": []}
+    experiences = {"success": [], "failure": [], "term": []}
     for row in candidates:
         if row.kind not in experiences or row.corpus_id != corpus_id or row.scope_sha256 != snapshot_hash:
             continue
@@ -192,9 +192,9 @@ def freeze_memory_context(db, owner_id, corpus_id, question, snapshot_hash):
         if score:
             experiences[row.kind].append((score, row))
     selected = [("preference", row) for row in preferences]
-    for kind in ("success", "failure"):
+    for kind in ("success", "failure", "term"):
         experiences[kind].sort(key=lambda value: (-value[0], value[1].id))
-        selected.extend(("experience", row) for _, row in experiences[kind][:2])
+        selected.extend(("experience", row) for _, row in experiences[kind][:2 if kind != "term" else 4])
     return [{"id": row.id, "kind": category, "memory_kind": row.kind, "key": row.key,
              "content": row.content[:600], "version": row.version,
              "scope": "user_private" if row.corpus_id is None else "corpus_private"}

@@ -130,6 +130,13 @@ class MilvusVectorStore:
         except Exception as exc:
             raise ProviderError("Milvus 向量写入核对失败", "vector_store_write", retryable=True) from exc
 
+    def drop_collection(self, name: str) -> None:
+        try:
+            # Milvus treats a missing collection as an already completed drop.
+            self.client.drop_collection(collection_name=name, timeout=self.timeout)
+        except Exception as exc:
+            raise ProviderError("Milvus 集合清理失败，可稍后重试", "vector_store_cleanup", retryable=True) from exc
+
     def close(self) -> None:
         self.client.close()
 

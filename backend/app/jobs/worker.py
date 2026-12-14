@@ -3,7 +3,7 @@ import logging
 import threading
 import time
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from langgraph.checkpoint.postgres import PostgresSaver
 from sqlalchemy import select
@@ -12,10 +12,10 @@ from app.agents.workflow import Workflow, initial_state
 from app.core.config import get_settings
 from app.core.db import Session
 from app.core.errors import BudgetExhausted, DomainError, InterruptedRun, ProviderError
-from app.core.models import IngestionTiming, Paper, PaperVersion, QuestionRun, uid
+from app.core.models import IngestionTiming, Paper, PaperVersion, QuestionRun, RunEvent, now, uid
 from app.core.security import redact
 from app.integrations.providers import ModelProvider
-from app.jobs.services import check_attempt, claim_job, emit, heartbeat
+from app.jobs.services import check_attempt, claim_job, emit, heartbeat, resume_input, transition_task
 from app.knowledge.ingestion import ingest_version, ingestion_queue_seconds
 
 log = logging.getLogger("paperqa.worker")
@@ -80,6 +80,28 @@ class JobGuard:
         return self(immediate=True)
 
 
+def defer_stage(db, run, error, settings):
+    """Give the worker slot back during a long cooldown without replaying the entire job."""
+    if (not isinstance(error, ProviderError) or not error.retryable
+            or error.code not in {"provider_http_429", "circuit_open"}
+            or run.attempt >= settings.max_job_attempts or not run.config.get("provider_max_retries")):
+        return False
+    checkpoint = resume_input(run)
+    if not checkpoint:
+        return False
+    delay = max(1., getattr(error, "retry_after_seconds", run.config.get(
+        "circuit_cooldown_seconds", settings.circuit_cooldown_seconds)))
+    first = db.scalar(select(RunEvent.created_at).where(RunEvent.run_id == run.id,
+                      RunEvent.kind == "started").order_by(RunEvent.seq).limit(1))
+    if not first or (now() - first.replace(tzinfo=timezone.utc)).total_seconds() + delay >= run.config["max_run_seconds"]:
+        return False
+    transition_task(run, "queued", expected_attempt=run.attempt)
+    run.lease_until = now() + timedelta(seconds=delay)
+    emit(db, run.id, run.attempt, "stage_deferred", {"node": checkpoint[0], "code": error.code,
+         "seconds": round(delay, 3), "message": "保留已完成步骤，等待模型服务恢复"})
+    return True
+
+
 def process_job(sessions, settings, provider, job, checkpointer=None):
     kind, object_id, attempt = job
     started_at = datetime.now(timezone.utc)
@@ -137,7 +159,10 @@ def process_job(sessions, settings, provider, job, checkpointer=None):
                       (obj.status == "running" and not obj.cancel_requested if kind == "run" else
                        obj.status in ("parsing", "indexing")))
             if active:
-                obj.status, obj.error, obj.lease_until = "failed", message, None
+                if kind == "run" and defer_stage(db, obj, exc, settings):
+                    return
+                transition_task(obj, "failed", expected_attempt=attempt)
+                obj.error, obj.lease_until = message, None
                 if kind == "run":
                     emit(db, obj.id, attempt, "failed", {"message": message,
                          "code": getattr(exc, "code", type(exc).__name__), "request_id": obj.id})
@@ -156,6 +181,9 @@ def process_job(sessions, settings, provider, job, checkpointer=None):
     finally:
         stopped.set()
         keeper.join(timeout=2)
+        if kind == "run" and settings.langfuse_enabled:
+            from app.integrations.langfuse_trace import enqueue
+            enqueue(sessions, settings, object_id, attempt)
 
 
 def main():
@@ -177,8 +205,10 @@ def main():
             job = claim_job(Session, settings)
             if job:
                 process_job(Session, settings, ModelProvider(settings), job, saver)
-            elif not args.once:
-                time.sleep(1)
+            else:
+                from app.knowledge.evolution import idle_inspection
+                if not idle_inspection(Session) and not args.once:
+                    time.sleep(1)
             if args.once:
                 return
 

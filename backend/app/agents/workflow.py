@@ -1,3 +1,4 @@
+import re
 import time
 from datetime import timezone
 from typing import TypedDict
@@ -5,6 +6,13 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 from sqlalchemy import select
 
+from app.agents.adaptive_retrieval import (
+    evidence_points,
+    fast_claim_supported,
+    fast_risk,
+    gap_queries,
+    suggest_path,
+)
 from app.agents.evidence_aliases import (
     alias_evidence_ids,
     alias_sources,
@@ -52,17 +60,21 @@ from app.core.models import (
 from app.core.personal_models import check_personal_model, decrypt_personal_chat
 from app.core.schemas import Analysis, EvidenceGate, Plan, Reranking, Subquestion, Verification
 from app.core.security import redact
-from app.jobs.services import check_attempt, emit
+from app.jobs.services import RESUMABLE_NODES, check_attempt, emit, resume_input, stage_input, transition_task
 from app.knowledge.evidence import evidence_data, validate_evidence, validate_range
 from app.knowledge.evidence_context import (
     CAPTURE_QUESTION,
     MAX_CONTEXT_RANGE_CHARS,
     MAX_CONTEXT_RANGES,
+    bind_complete_excerpts,
     capture_citations_from_rationale,
     direct_answer_claims,
     direct_family_survivor_claims,
+    event_object_sources,
     focused_evidence_sources,
+    identity_candidates,
     quoted_round_counts,
+    shared_ready_passage,
     spread_source_ranges,
 )
 from app.knowledge.facet_retrieval import select_context_candidates
@@ -73,6 +85,7 @@ from app.knowledge.grounding import (
     uncovered_questions,
 )
 from app.knowledge.ingestion import index_config
+from app.knowledge.near_evidence import near_evidence_candidates
 from app.knowledge.query_rewrite import rewrite_queries
 from app.knowledge.vector_store import production_store
 
@@ -111,6 +124,8 @@ class AgentState(TypedDict, total=False):
     gate_source_ids: list[str]
     verification_source_ids: list[str]
     gate_next: str
+    fast_path: bool
+    replanned: bool
 
 
 class Workflow:
@@ -122,6 +137,7 @@ class Workflow:
         self.started = time.monotonic()
         with self.sessions() as db:
             run = check_attempt(db, run_id, attempt)
+            self.recovery = resume_input(run) if attempt > 1 else None
             self.limits = run.config
             self.owner_id = run.owner_id
             self.parent_id = run.parent_run_id
@@ -164,7 +180,8 @@ class Workflow:
         state["elapsed_seconds"] = round(time.monotonic() - self.started, 3)
         with self.sessions.begin() as db:
             run = check_attempt(db, self.run_id, self.attempt, lock=True)
-            run.state = dict(state)
+            if kind != "evidence_gate_expanded":
+                run.state = dict(state)
             emit(db, run.id, self.attempt, kind, payload)
         return state
 
@@ -218,7 +235,10 @@ class Workflow:
             db.add(call)
             state["embedding_calls" if role == "Embedding" else "calls"] = usage[
                 "embedding_calls" if role == "Embedding" else "model_calls"] + 1
-            run.state = dict(state)
+            # A call in progress is not a completed stage. Keep its immutable
+            # input until the node saves its validated output.
+            if "_checkpoint" not in run.state:
+                run.state = dict(state)
             emit(db, run.id, self.attempt, "model_started", {"role": role, "call_id": call.id,
                  "estimated_input_tokens": estimated, "reserved_tokens": estimated + output})
         return call.id, output
@@ -277,11 +297,68 @@ class Workflow:
     def call(self, state, role, prompt, data, schema, *, prompt_key=None):
         try:
             return self.call_once(state, role, prompt, data, schema, prompt_key=prompt_key)
-        except StructuredOutputError:
-            if (role not in {"Planner", "EvidenceGate", "Verifier"} and prompt_key != "AnalystFocusedRetry"
-                    or not self.budget_available(state)):
+        except ProviderError as exc:
+            repairable = (isinstance(exc, StructuredOutputError)
+                          and (role in {"Planner", "EvidenceGate", "Verifier"} or prompt_key == "AnalystFocusedRetry"))
+            truncated = exc.code == "output_truncated" and role in {"Planner", "Analyst", "Verifier"}
+            reserve = 2 if role == "Analyst" and state["mode"] == "full_agent" else 1
+            if not (repairable or truncated) or not self.budget_available(state, reserve):
                 raise
+            if (truncated and role == "Verifier" and len(data["draft"]["claims"]) > 1
+                    and self.budget_available(state, 2)):
+                return self.retry_verification_batches(state, prompt, data)
+            if truncated and role == "Analyst" and not prompt_key:
+                targets = data["plan"]["subquestions"]
+                if len(targets) > 1 and self.budget_available(state, len(targets) + reserve - 1):
+                    return self.retry_analysis_targets(state, prompt, data)
         return self.call_once(state, role, prompt, data, schema, prompt_key=prompt_key, format_retry=True)
+
+    def retry_analysis_targets(self, state, prompt, data):
+        """After truncation, isolate each target once, then verify the whole answer."""
+        claims, gaps, missing = [], [], []
+        conflict = False
+        for target in data["plan"]["subquestions"]:
+            target_id = target["id"]
+            part = {**data, "plan": {**data["plan"], "subquestions": [target]},
+                    "only_target": target_id}
+            result = self.call_once(state, "Analyst", prompt, part, Analysis, format_retry=True)
+            ids = set()
+            for claim in result.claims:
+                if set(claim.subquestion_ids) != {target_id} or claim.id in ids:
+                    raise ProviderError("分项生成返回重复论点或不属于本项的子问题")
+                ids.add(claim.id)
+                claims.append(claim.model_copy(update={"id": f"part-{len(claims) + 1}"}))
+            if any(gap.subquestion_id != target_id for gap in result.subquestion_gaps):
+                raise ProviderError("分项生成返回其他子问题的缺口")
+            missing.extend(result.subquestion_gaps)
+            gaps.extend(result.gaps)
+            conflict |= result.has_conflict
+        if len(claims) > 20 or len(gaps) > 12 or len(missing) > 5:
+            raise ProviderError("分项生成结果超出合并上限")
+        return Analysis(claims=claims, gaps=gaps, subquestion_gaps=missing, has_conflict=conflict)
+
+    def retry_verification_batches(self, state, prompt, data):
+        """Bound the retry to two batches. A failed batch never yields partial approvals."""
+        claims = data["draft"]["claims"]
+        middle = (len(claims) + 1) // 2
+        reports = []
+        for group in (claims[:middle], claims[middle:]):
+            ids = {item["id"] for item in group}
+            batch = {**data, "draft": {**data["draft"], "claims": group},
+                     "other_claims_for_context": [c["text"] for c in claims if c["id"] not in ids],
+                     "reference_issues": [i for i in data["reference_issues"] if i.get("claim_id") in ids]}
+            reports.append(self.call_once(state, "Verifier", prompt, batch, Verification, format_retry=True))
+        issues = [i for part in reports for i in part.issues]
+        if len(issues) > 30:
+            raise ProviderError("核验问题过多，不能安全合并分批结果")
+        result = Verification(
+            approved_claim_ids=list(dict.fromkeys(k for part in reports for k in part.approved_claim_ids)),
+            claim_reviews=[r for part in reports for r in part.claim_reviews],
+            issues=issues,
+            followup_queries=list(dict.fromkeys(q for part in reports for q in part.followup_queries))[:3],
+        )
+        validate_verification_claim_ids(data["draft"], result)
+        return result
 
     def call_once(self, state, role, prompt, data, schema, *, prompt_key=None, format_retry=False):
         self.guard()
@@ -294,8 +371,15 @@ class Workflow:
             prompt = prompt_record["text"]
         if format_retry:
             prompt += "\n上次输出未通过格式校验。请重新返回一个完整 JSON 对象，按 Schema 填写字段和类型，省略解释和 Markdown。"
+            prompt += "压缩重复措辞和理由，保留必要条件、引用和缺证项，确保在输出上限内完成。"
             if role == "Verifier":
                 prompt += "每条判定只用 draft.claims 中逐字复制的 ID，每个 ID 仅判定一次。"
+                if "other_claims_for_context" in data:
+                    prompt += "仅核验本批论点。其他批次的文字只供理解整体覆盖情况，不得当成证据或据此判定本批缺项。"
+            if role == "Planner":
+                prompt += "每个目标只保留一条短查询，保留所有明确要求，禁止输出分析过程。"
+            if role == "Analyst" and "only_target" in data:
+                prompt += "本次只回答 plan.subquestions 中的唯一目标，subquestion_ids 只填 only_target。其余问题留给其他批次，不列作缺口。优先逐字引用最短完整原句。"
         request = {"data": data, "prompt": prompt, "schema": schema.model_json_schema()}
         # Includes the adapter instruction's framing, role and Schema.
         estimated = estimate_tokens(request) + 1024
@@ -361,7 +445,17 @@ class Workflow:
             and not memory_context
             and CAPTURE_QUESTION.fullmatch(state["question"].strip())
         )
-        if state["mode"] == "baseline_rag" or single_capture:
+        policy = self.limits.get("adaptive_retrieval", "off")
+        if policy != "off" and self.gate_enabled(state) and not state.get("replanned"):
+            decision = suggest_path(state["question"], len(manifest), bool(
+                context or self.parent_id or memory_context or self.limits.get("previous_questions")
+                or self.limits.get("conversation_summary") or self.limits.get("compress_history")))
+            state["fast_path"] = (policy == "active" and decision["suggestion"] == "fast"
+                                  and self.limits["max_retrieval_rounds"] > 1)
+            self.save(state, "path_decision", {**decision, "policy": policy, "documents": len(manifest),
+                      "actual": "fast" if state["fast_path"] else "full",
+                      "fallback_round_available": self.limits["max_retrieval_rounds"] > 1})
+        if state["mode"] == "baseline_rag" or single_capture or state.get("fast_path"):
             state["plan"] = Plan(normalized_question=state["question"], subquestions=[
                 {"id": "q1", "target": state["question"], "queries": [state["question"][:500]]},
             ]).model_dump()
@@ -445,6 +539,7 @@ class Workflow:
                        for i in range(max((len(s["queries"]) for s in subs), default=0))
                        for sub in subs if i < len(sub["queries"])]
         queries, candidates = set(state["executed_queries"]), {}
+        retrieval_audits = []
         queries_total = len({query.strip().lower() for _, query in pending[:15]} - queries)
         queries_done = 0
         for sub_id, query in pending[:15]:
@@ -455,6 +550,7 @@ class Workflow:
             if normalized in queries:
                 continue
             queries.add(normalized)
+            recall_started = time.monotonic()
             with self.sessions.begin() as db:
                 check_attempt(db, self.run_id, self.attempt)
                 snapshot = db.get(Snapshot, state["snapshot_id"])
@@ -472,14 +568,15 @@ class Workflow:
                         with self.sessions.begin() as audit_db:
                             check_attempt(audit_db, self.run_id, self.attempt, lock=True)
                             emit(audit_db, self.run_id, self.attempt, kind, payload)
-                    ranked = tools.search_context_evidence(query, self.limits, self.lexical_cache,
+                    config = self.limits
+                    if state.get("fast_path"):
+                        config = {**config, "local_reranker_max_candidates":
+                                  min(8, config["local_reranker_max_candidates"])}
+                    ranked = tools.search_context_evidence(query, config, self.lexical_cache,
                         guard=self.guard, deadline=self.started + self.limits["max_run_seconds"], observe=observe,
                         query_variants=query_variants)
                 else:
                     ranked = tools.search_evidence(query)
-                if ranked.degradation:
-                    emit(db, self.run_id, self.attempt, "retrieval_degraded", {
-                        "subquestion_id": sub_id, "round": state["round"], **ranked.degradation})
                 for candidate in ranked:
                     chunk = db.get(Chunk, candidate["chunk_id"])
                     member = next((m for m in snapshot.manifest
@@ -516,11 +613,22 @@ class Workflow:
                                        subquestion_id=sub_id, query=query, rankings=ranked))
                 queries_done += 1
                 check_attempt(db, self.run_id, self.attempt, lock=True)
+                if ranked.degradation:
+                    emit(db, self.run_id, self.attempt, "retrieval_degraded", {
+                        "subquestion_id": sub_id, "round": state["round"], **ranked.degradation})
+                retrieval_audits.append({
+                    "seconds": round(time.monotonic() - recall_started, 4),
+                    "round": state["round"], "subquestion_id": sub_id,
+                    "query_sha256": digest(query), "candidate_count": len(ranked),
+                    "candidate_ids": [item["chunk_id"] for item in ranked],
+                    "routes": sorted({route for item in ranked for route in item.get("ranks", {})}),
+                })
                 emit(db, self.run_id, self.attempt, "retrieval_progress", {
                     "round": state["round"], "queries_done": queries_done, "queries_total": queries_total,
                     "candidate_count": len(candidates)})
         # Balance candidate documents before semantic reranking; never discard a chunk just
         # because an earlier round saw it. New gap queries may make its result blocks useful.
+        selection_started = time.monotonic()
         grouped = {}
         for item in sorted(candidates.values(), key=lambda x: -x["score"]):
             grouped.setdefault(item["index_id"], []).append(item)
@@ -528,7 +636,7 @@ class Workflow:
                 for items in grouped.values() if i < len(items)][:24]
         if use_context:
             selected = select_context_candidates(candidates.values(), state["seen_chunks"] if not first_context_pass else ())
-        elif pool and state["mode"] != "baseline_rag":
+        elif pool and state["mode"] != "baseline_rag" and not state.get("fast_path"):
             result = self.call(state, "Reranker", RERANKER, {
                 "question": state["question"], "plan": state["plan"],
                 "candidates": [{"chunk_id": c["chunk_id"],
@@ -548,8 +656,21 @@ class Workflow:
                 if item.score > 0 and item.relevant_block_ids:
                     selected.append({**candidate, "blocks": [b for b in candidate["blocks"]
                                      if b["block_id"] in item.relevant_block_ids]})
+        elif state["mode"] == "baseline_rag" and len(grouped) == 1:
+            selected = identity_candidates(state["question"], pool)
         else:
             selected = pool
+        selection_input_count = len(candidates) if use_context else len(pool)
+        selection = {
+            "selection_seconds": round(time.monotonic() - selection_started, 4),
+            "round": state["round"],
+            "strategy": "facet_context" if use_context else "fast_recall" if state.get("fast_path") else
+                       "llm_rerank" if pool and state["mode"] != "baseline_rag" else "fused_recall",
+            "candidate_count": selection_input_count,
+            "selected_chunk_ids": [item["chunk_id"] for item in selected],
+            "selected_count": len(selected),
+            "dropped_count": max(0, selection_input_count - len(selected)),
+        }
         sources, counts, size = {}, {}, 0
         with self.sessions.begin() as db:
             snapshot = db.get(Snapshot, state["snapshot_id"])
@@ -604,14 +725,13 @@ class Workflow:
                             info["block_id"] == context_range["block_id"] and
                             start < info["char_end"] and info["char_start"] < end for info in sources.values()))
 
-            # Keep a representative citation when a subquestion already has
-            # usable evidence, including evidence that can be combined on a retry.
+            # Reserve one per target first, then the remaining co-supporting citations.
             previous = {info["id"]: info for info in state["sources"]}
-            previous_citations = dict.fromkeys(
-                review["evidence_ids"][0]
-                for review in (state.get("evidence_readiness") or {}).get("reviews", [])
-                if review["status"] in {"ready", "partial"} and review["evidence_ids"]
-            )
+            groups = [r["evidence_ids"] for r in state.get("evidence_readiness", {}).get("reviews", [])
+                      if r["status"] in {"ready", "partial"} and r["evidence_ids"]]
+            previous_citations = dict.fromkeys(group[0] for group in groups)
+            if self.adaptive_active(state):
+                previous_citations.update(dict.fromkeys(key for group in groups for key in group[1:]))
             context_count = 0
             for evidence_id in previous_citations:
                 info = previous.get(evidence_id)
@@ -666,8 +786,15 @@ class Workflow:
         state.update(sources=list(sources.values()), seen_chunks=sorted(set(state["seen_chunks"]) |
                      {candidate["chunk_id"] for candidate in selected}), executed_queries=sorted(queries),
                      pending_queries=[], no_improvement=not (set(sources) - before))
+        for payload in retrieval_audits:
+            self.save(state, "retrieval_recall", payload)
+        self.save(state, "retrieval_selection", selection)
         return self.save(state, "retriever", {"message": "混合检索、精排与原文定位完成", "round": state["round"],
-                                               "evidence_count": len(sources), "new_evidence": len(set(sources)-before)})
+                         "evidence_count": len(sources), "new_evidence": len(set(sources)-before), **selection,
+                         "selected_sources": [{"evidence_id": info["id"],
+                                               "context_for": info.get("context_for"),
+                                               "carried_from_previous_round": info["id"] in before}
+                                              for info in sources.values()]})
 
     def deterministic_issues(self, state):
         issues = coverage_issues(state.get("plan", {}), state["draft"])
@@ -682,6 +809,7 @@ class Workflow:
         ids = set()
         with self.sessions() as db:
             snapshot = db.get(Snapshot, state["snapshot_id"])
+            titles = {m["parse_revision_id"]: m.get("title") for m in snapshot.manifest}
             for claim in state["draft"]["claims"]:
                 if claim["id"] in ids:
                     raise ProviderError("Analyst 论点 ID 重复")
@@ -694,11 +822,12 @@ class Workflow:
                     try:
                         if not span or span.id not in allowed or span.run_id != self.run_id:
                             raise DomainError("证据 ID 未提供或不属于本次运行")
-                        validate_evidence(db, snapshot, span)
+                        origin = validate_evidence(db, snapshot, span)
                         if span.invocation_id and not any(label in claim["text"] for label in ("工具记录", "日志记录")):
                             issues.append({"claim_id": claim["id"], "type": "unsupported_claim",
                                            "message": "外部观察论点必须明确标注工具记录或日志记录，不能冒充正式文档事实"})
-                        validated_sources[span.id] = {"id": span.id, "quote": span.quote}
+                        validated_sources[span.id] = {"id": span.id, "quote": span.quote,
+                            "snapshot_title": titles.get(origin.parse_revision_id) if span.block_id else None}
                     except DomainError as exc:
                         issues.append({"claim_id": claim["id"], "type": "invalid_reference", "message": str(exc)})
                 issues.extend(numeric_issues(claim, validated_sources))
@@ -716,6 +845,11 @@ class Workflow:
         if gate_source_ids:
             sources = [source for source in sources if source["id"] in gate_source_ids]
         state["verification_source_ids"] = []
+        if len(subquestions) > 1 and not state["issues"] and state["mode"] == "full_agent":
+            shared = shared_ready_passage(subquestions, state.get("evidence_readiness", {}), sources)
+            if shared:
+                sources = shared
+                state["verification_source_ids"] = [s["id"] for s in sources]
         if len(subquestions) == 1 and not state["issues"]:
             subquestion_id = subquestions[0]["id"]
             ready_evidence_ids = {
@@ -750,6 +884,8 @@ class Workflow:
         with self.sessions() as db:
             memory_context = active_frozen_context(db, self.owner_id, self.limits.get("memory_context", []))
         single_target = len(subquestions) == 1 and has_single_explicit_target(state["question"])
+        if single_target and state["mode"] == "baseline_rag" and not state["issues"]:
+            sources = event_object_sources(state["question"], sources)
         asks_deadline = single_target and bool(DEADLINE_INTERROGATIVE.search(state["question"]))
         issues = state["issues"]
         focused = (
@@ -762,8 +898,12 @@ class Workflow:
                  or (state["revisions"] > 0 and any(issue["type"] == "numeric_mismatch" for issue in issues)))
         )
         aliases = build_aliases(sources)
+        # Generate only for answerable targets. Retain the full plan for validation,
+        # coverage and final gaps even if the analyst returns no gaps of its own.
+        blocked = set(state.get("evidence_readiness", {}).get("blocked_ids", []))
+        targets = [q for q in subquestions if q["id"] not in blocked]
         data = {
-            "question": state["question"], "plan": state["plan"],
+            "question": state["question"], "plan": {**state["plan"], "subquestions": targets},
             "single_explicit_target": single_target,
             "sources": alias_sources(sources, aliases),
             "previous_draft": alias_evidence_ids(state["draft"], aliases) if issues and not focused else None,
@@ -771,6 +911,25 @@ class Workflow:
             "memory_hints": memory_context,
             "evidence_readiness": alias_evidence_ids(state.get("evidence_readiness", {}), aliases),
         }
+        if (self.limits.get("structured_facts_enabled") and state["mode"] == "full_agent"
+                and not focused and data["sources"] and self.budget_available(dict(state), 3)):
+            from app.agents.policy_constraints import fact_warnings
+            from app.agents.structured_facts import PROMPT, Facts, grounded_facts
+            try:
+                facts = self.call_once(state, "Analyst", PROMPT,
+                    {"question": state["question"], "sources": data["sources"]}, Facts, prompt_key="ExtractFacts")
+                # Hints cannot replace the original sources, verifier, or publication checks.
+                data["candidate_facts"] = grounded_facts(facts, data["sources"])
+                warnings = fact_warnings(data["candidate_facts"], data["sources"])
+                if warnings:
+                    data["constraint_warnings"] = warnings
+                with self.sessions.begin() as db:
+                    check_attempt(db, self.run_id, self.attempt, lock=True)
+                    emit(db, self.run_id, self.attempt, "fact_alignment", {
+                        "proposed": len(facts.facts), "aligned": len(data["candidate_facts"]),
+                        "constraint_warnings": len(warnings)})
+            except StructuredOutputError:
+                data["candidate_facts"] = []
         if focused:
             # Reasons can restate the unasked background. Keep the reviewed citation IDs.
             data["evidence_readiness"] = {"reviews": [
@@ -792,6 +951,8 @@ class Workflow:
             analysis = self.call(state, "Analyst", ANALYST_FOCUSED_RETRY if focused else ANALYST,
                                  data, Analysis, prompt_key="AnalystFocusedRetry" if focused else None)
             state["draft"] = restore_evidence_ids(analysis.model_dump(), aliases)
+            for claim in state["draft"]["claims"]:
+                bind_complete_excerpts(claim, sources)
         except ProviderError as exc:
             if exc.code != "structured_output_invalid":
                 raise
@@ -819,7 +980,10 @@ class Workflow:
             bad = {i["claim_id"] for i in state["issues"]}
             state["approved_claims"] = [c for c in state["draft"]["claims"] if c["id"] not in bad]
         return self.save(state, "analyst", {"message": message, "claim_count": len(state["draft"]["claims"]),
-                                             "gaps": state["draft"]["gaps"], "reference_issues": state["issues"]})
+                                             "gaps": state["draft"]["gaps"], "reference_issues": state["issues"],
+                                             "draft_claims": [{"id": c["id"], "text": c["text"][:500],
+                                                               "evidence": c["evidence"]}
+                                                              for c in state["draft"]["claims"][:8]]})
 
     def after_analyst(self, state):
         if state["mode"] != "full_agent":
@@ -937,11 +1101,42 @@ class Workflow:
                 issues.append(issue)
         state["pending_queries"] = [("gap", q) for q in verification.followup_queries
                                     if q.strip().lower() not in state["executed_queries"]]
+        if self.adaptive_active(state):
+            state["pending_queries"] = gap_queries(state, coverage, verification.followup_queries)
         return self.save(state, "verifier", {"message": "逐论点核验完成", "approved": len(approved),
                          "issues": issues, "claim_reviews": state["verification_reviews"], "uncovered": coverage})
 
     def gate_enabled(self, state):
         return state["mode"] == "full_agent" and self.limits.get("evidence_gate_enabled", True)
+
+    def adaptive_active(self, state):
+        return self.gate_enabled(state) and self.limits.get("adaptive_retrieval") == "active"
+
+    def fallback(self, state, reason):
+        with self.sessions() as db:
+            usage = usage_summary(db, self.run_id, self.limits)
+        remaining = {
+            "rounds": self.limits["max_retrieval_rounds"] - state["round"],
+            "calls": self.limits["max_model_calls"] - usage["model_calls"],
+            "tokens": self.limits["max_run_tokens"] - usage["reserved_or_actual_tokens"],
+            "seconds": round(max(0, self.limits["max_run_seconds"] - (time.monotonic() - self.started)), 3),
+        }
+        reserve = 4 if self.limits.get("retrieval_strategy") == "facet_context" else 5
+        retry = remaining["rounds"] > 0 and self.budget_available(state, reserve=reserve)
+        # The original query must be eligible for full reranking. Keep its
+        # audit records and all accounting, discard provisional claims and IDs.
+        state.update(fast_path=False, replanned=True, draft={}, approved_claims=[], approved_ids=[],
+                     issues=[], pending_queries=[], verification_reviews=[], verification_source_ids=[],
+                     gate_source_ids=[], no_improvement=False)
+        if retry:
+            state.update(sources=[], seen_chunks=[], executed_queries=[], evidence_readiness={})
+        else:
+            state["stop_reason"] = "budget_exhausted"
+            state["issues"] = [{"claim_id": None, "type": "missing_evidence", "message": reason}]
+        dest = "planner" if retry else "publish"
+        self.save(state, "path_fallback", {"round": state["round"], "reason": reason,
+                                          "remaining": remaining, "next": dest})
+        return dest
 
     def inspect_evidence(self, state, sources):
         aliases = build_aliases(sources)
@@ -978,9 +1173,21 @@ class Workflow:
                 readiness = self.inspect_evidence(state, sources)
         state["gate_source_ids"] = [source["id"] for source in sources] if len(sources) < len(state["sources"]) else []
         state["evidence_readiness"] = readiness
+        self.save(state, "evidence_decision", {
+            "round": state["round"],
+            "points": evidence_points(state["plan"], readiness["reviews"]),
+            "reviews": [{
+                "subquestion_id": review["subquestion_id"], "status": review["status"],
+                "evidence_ids": review["evidence_ids"], "reason": review["reason"],
+                "followup_count": len(review["followup_queries"]),
+            } for review in readiness["reviews"]],
+        })
         can_retry = (readiness["pending_queries"] and (state["round"] == 1 or not state["no_improvement"]) and
                      state["round"] < self.limits["max_retrieval_rounds"] and self.budget_available(state, reserve=4))
-        if can_retry:
+        risk = fast_risk(state["question"], readiness["reviews"], sources) if state.get("fast_path") else None
+        if risk:
+            state["gate_next"] = self.fallback(state, risk)
+        elif can_retry:
             state["pending_queries"] = readiness["pending_queries"]
             state["gate_next"] = "retriever"
         elif len(readiness["blocked_ids"]) == len(state["plan"]["subquestions"]):
@@ -989,6 +1196,9 @@ class Workflow:
             state["gate_next"] = "analyst"
         return self.save(state, "evidence_gate", {"round": state["round"],
                          "blocked_count": len(readiness["blocked_ids"]), "next": state["gate_next"],
+                         "queries": [query for _, query in readiness["pending_queries"]]
+                         if state["gate_next"] == "retriever" else [],
+                         "stop_reason": state.get("stop_reason"),
                          "reviews": readiness["reviews"]})
 
     def after_verifier(self, state):
@@ -1002,7 +1212,10 @@ class Workflow:
                 state["stop_reason"] = "budget_exhausted"
                 return "publish"
             return "retriever"
-        if (any(i.get("claim_id") for i in state["issues"]) and
+        readiness = state.get("evidence_readiness", {})
+        missed_ready_part = (not state["approved_claims"] and readiness.get("blocked_ids")
+                             and any(r["status"] == "ready" for r in readiness["reviews"]))
+        if ((missed_ready_part or any(i.get("claim_id") for i in state["issues"])) and
                 state["revisions"] < self.limits["max_revision_rounds"]):
             if not self.budget_available(state, reserve=2):
                 state["stop_reason"] = "budget_exhausted"
@@ -1016,9 +1229,16 @@ class Workflow:
     def route(self, state):
         # Conditional edge functions only select an edge. Persist counters in a node
         # so revisions and stop reasons actually become LangGraph state updates.
-        state["next_node"] = self.after_verifier(state)
-        return self.save(state, "routing", {"next": state["next_node"],
-                                              "stop_reason": state.get("stop_reason")})
+        if state.get("fast_path") and (state["issues"] or state["draft"]["gaps"]
+                                      or state["draft"]["has_conflict"] or not fast_claim_supported(state)):
+            state["next_node"] = self.fallback(state, "论点存在冲突、缺口或未通过核验")
+        else:
+            state["next_node"] = self.after_verifier(state)
+        return self.save(state, "routing", {
+            "round": state["round"], "next": state["next_node"], "stop_reason": state.get("stop_reason"),
+            "queries": [query for _, query in state["pending_queries"]] if state["next_node"] == "retriever" else [],
+            "issue_types": sorted({issue["type"] for issue in state["issues"]}),
+        })
 
     def publish(self, state):
         publication_started = time.monotonic()
@@ -1053,6 +1273,22 @@ class Workflow:
             status = "conflicted"
         else:
             status = "partial" if gaps else "supported"
+        reference_evidence = (near_evidence_candidates(state["question"], state.get("sources", []))
+                              if status in {"insufficient", "partial", "conflicted"} else [])
+        memory_suggestions = []
+        seen_terms = set()
+        for issue in state["issues"]:
+            if issue["type"] != "numeric_mismatch":
+                continue
+            match = re.search(r"单位「([^」]+)」", issue["message"])
+            if not match or match[1] in seen_terms:
+                continue
+            unit = match[1]
+            seen_terms.add(unit)
+            memory_suggestions.append({
+                "kind": "term", "key": f"quantity_unit:{unit}", "content": f"本知识库出现量词或单位「{unit}」，保留原文写法，确认后再用于数量核验。",
+                "reason": issue["message"], "source_run_id": self.run_id,
+            })
         usage = {"model_calls": state["calls"], "embedding_calls": state["embedding_calls"],
                  "retrieval_rounds": state["round"], "revision_rounds": state["revisions"],
                  "input_tokens": state["input_tokens"], "output_tokens": state["output_tokens"],
@@ -1074,7 +1310,9 @@ class Workflow:
                 answer = AnswerRevision(id=uid(), run_id=run.id, evidence_status=status,
                                         gaps=list(dict.fromkeys(gaps)), issues=state["issues"] + issues,
                                         stop_reason=state.get("stop_reason") or "completed",
-                                        usage=usage, clarification=state.get("plan", {}).get("clarification"))
+                                        usage=usage, clarification=state.get("plan", {}).get("clarification"),
+                                        reference_evidence=reference_evidence,
+                                        memory_suggestions=memory_suggestions)
                 db.add(answer)
                 db.flush()
                 for position, draft in enumerate(claims):
@@ -1086,9 +1324,19 @@ class Workflow:
                     for evidence_id, relation in links:
                         db.add(ClaimEvidence(claim_id=claim.id, evidence_id=evidence_id, relation=relation))
             require_human_review = bool(run.config.get("answer_review_required", False))
-            run.status = "review_pending" if require_human_review else "completed"
+            transition_task(run, "review_pending" if require_human_review else "completed",
+                            expected_attempt=self.attempt)
             run.lease_until = None
             run.state = dict(state, elapsed_seconds=usage["elapsed_seconds"])
+            emit(db, run.id, self.attempt, "answer_outcome", {
+                "round": state["round"],
+                "evidence_status": status,
+                "stop_reason": state.get("stop_reason") or "completed",
+                "claim_count": len(claims),
+                "gap_count": len(gaps),
+                "issue_types": sorted({issue["type"] for issue in state["issues"] + issues}),
+                "coverage_gap_count": len(coverage),
+            })
             emit(db, run.id, self.attempt, "node_finished", {"node": "publish",
                  "seconds": round(time.monotonic()-publication_started, 3), "error": None})
             emit(db, run.id, self.attempt,
@@ -1099,7 +1347,9 @@ class Workflow:
 
     def start_node(self, name, state):
         with self.sessions.begin() as db:
-            check_attempt(db, self.run_id, self.attempt, lock=True)
+            run = check_attempt(db, self.run_id, self.attempt, lock=True)
+            if name in RESUMABLE_NODES:
+                run.state = stage_input(run, name, state)
             emit(db, self.run_id, self.attempt, "node_started", {
                 "node": name, "round": state["round"] + (1 if name == "retriever" else 0),
                 "revisions": state["revisions"]})
@@ -1122,7 +1372,7 @@ class Workflow:
                             "node": name, "seconds": round(time.monotonic()-started, 3), "error": error})
         return execute
 
-    def graph(self, checkpointer=None):
+    def graph(self, checkpointer=None, start="planner"):
         from app.agents.workflow_tools import WorkflowTools
         builder = StateGraph(AgentState)
         builder.add_node("planner", self.timed_node("planner", self.planner))
@@ -1133,7 +1383,7 @@ class Workflow:
         builder.add_node("verifier", self.timed_node("verifier", self.verifier))
         builder.add_node("route", self.timed_node("route", self.route))
         builder.add_node("publish", self.publish)
-        builder.add_edge(START, "planner")
+        builder.add_edge(START, start)
         builder.add_conditional_edges("planner", lambda s: "publish" if s["plan"]["needs_clarification"] else "retriever")
         builder.add_conditional_edges("retriever", lambda s: "tools" if self.limits.get("workflow_mcp_enabled") and
             s["mode"] != "baseline_rag" else "evidence_gate" if self.gate_enabled(s) else "analyst")
@@ -1146,15 +1396,30 @@ class Workflow:
         return builder.compile(checkpointer=checkpointer)
 
     def execute(self, initial, checkpointer=None):
-        self.save(initial, "execution_manifest", {"manifest_sha256": self.limits.get("manifest_sha256"),
-                  "message": "按固定配置开始执行；未完成调用的资源预留跨 attempt 保留"})
+        start = "planner"
+        if self.recovery:
+            start, initial = self.recovery
+            with self.sessions.begin() as db:
+                run = check_attempt(db, self.run_id, self.attempt, lock=True)
+                snapshot = db.get(Snapshot, run.snapshot_id)
+                for source in initial["sources"]:
+                    span = db.get(EvidenceSpan, source["id"])
+                    if not span or span.run_id != run.id or span.quote != source["quote"]:
+                        raise DomainError("恢复点中的引用发生变化，不能继续执行")
+                    validate_evidence(db, snapshot, span)
+                emit(db, self.run_id, self.attempt, "stage_resumed", {
+                    "node": start, "round": initial["round"], "evidence_count": len(initial["sources"])})
+        else:
+            self.save(initial, "execution_manifest", {"manifest_sha256": self.limits.get("manifest_sha256"),
+                      "message": "按固定配置开始执行；未完成调用的资源预留跨 attempt 保留"})
         try:
-            self.graph(checkpointer).invoke(initial, {"configurable": {
+            self.graph(checkpointer, start).invoke(initial, {"configurable": {
                 "thread_id": f"{self.run_id}:{self.attempt}",
             }, "recursion_limit": 40})
         except BudgetExhausted as exc:
             with self.sessions() as db:
                 state = db.get(QuestionRun, self.run_id).state
+            state.pop("_checkpoint", None)
             state["stop_reason"] = "budget_exhausted"
             state["budget_category"] = exc.category
             self.publish(state)

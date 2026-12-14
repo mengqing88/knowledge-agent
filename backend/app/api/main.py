@@ -3,6 +3,7 @@ import base64
 import codecs
 import hashlib
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -27,11 +28,12 @@ from sqlalchemy.orm import Session as DBSession
 
 from app.agents.governance import digest, usage_summary
 from app.agents.progress import progress_event
+from app.agents.timeline import timeline
 from app.core.access import check_snapshot_access, corpus_role, lock_snapshot_publication, require_role
 from app.core.auth import CurrentUser, current_user
 from app.core.config import ROOT, get_settings
 from app.core.db import Session, get_db
-from app.core.errors import DomainError
+from app.core.errors import DomainError, ProviderError
 from app.core.models import (
     AcceptedAnswerExperience,
     AnswerApprovalRecord,
@@ -46,6 +48,7 @@ from app.core.models import (
     Paper,
     PaperVersion,
     ParseRevision,
+    PolicyDraft,
     QuestionRun,
     RetrievalRecord,
     ReviewRecord,
@@ -56,6 +59,7 @@ from app.core.models import (
 from app.core.schemas import (
     AnswerApprovalCreate,
     AnswerImpactDecision,
+    BoundaryConfirmation,
     CorpusCreate,
     DocumentUpdate,
     ReviewCreate,
@@ -76,14 +80,17 @@ from app.jobs.services import (
     published_answer_data,
     run_data,
     run_statuses,
+    transition_task,
     version_data,
 )
 from app.knowledge import impact as impact_module
+from app.knowledge import publications
 from app.knowledge.evidence import evidence_data
 from app.knowledge.ingestion import SUPPORTED_SUFFIXES
 from app.knowledge.retrieval_capacity import capacity_report, context_retrieval_enabled
 
 settings = get_settings()
+log = logging.getLogger("paperqa.api")
 
 
 @asynccontextmanager
@@ -102,6 +109,13 @@ async def domain_error(_request, exc):
                         headers={"Retry-After": "3"} if exc.status == 429 else None)
 
 
+@app.exception_handler(ProviderError)
+async def provider_error(_request, exc):
+    status = 503 if exc.retryable else 502
+    headers = {"Retry-After": "3"} if exc.retryable else None
+    return JSONResponse({"detail": str(exc), "code": exc.code}, status_code=status, headers=headers)
+
+
 @app.exception_handler(RequestValidationError)
 async def request_validation_error(request, exc):
     if request.url.path == "/api/auth/me/chat-model":
@@ -114,7 +128,16 @@ async def request_validation_error(request, exc):
 @app.exception_handler(SQLAlchemyError)
 async def database_error(_request, _exc):
     # Do not expose connection strings or database stack traces to the browser.
-    return JSONResponse({"detail": "数据库不可用，请启动 PostgreSQL 并执行迁移"}, status_code=503)
+    return JSONResponse({"detail": "数据库不可用，请启动 PostgreSQL 并执行迁移",
+                         "code": "database_unavailable"}, status_code=503)
+
+
+@app.exception_handler(Exception)
+async def internal_error(request, exc):
+    # Keep stack traces in server logs and expose one stable response shape.
+    log.error("未处理的 API 异常：%s %s (%s)", request.method, request.url.path, type(exc).__name__,
+              exc_info=(type(exc), exc, exc.__traceback__))
+    return JSONResponse({"detail": "服务内部错误，请稍后重试", "code": "internal_error"}, status_code=500)
 
 
 def _bge_status():
@@ -269,6 +292,9 @@ def add_corpus(body: CorpusCreate, user: CurrentUser, db: DB):
 def papers(corpus_id: str, user: CurrentUser, db: DB, include_history: bool = False):
     owned(db, Corpus, corpus_id, user.id)
     stmt = select(PaperVersion, Paper).join(Paper).where(Paper.corpus_id == corpus_id, Paper.deleted.is_(False))
+    if publications.installed(db):
+        stmt = stmt.where(~PaperVersion.id.in_(select(PolicyDraft.version_id).where(
+            PolicyDraft.status != "published")))
     if not include_history:
         stmt = stmt.where(or_(PaperVersion.is_active.is_(True), PaperVersion.status != "ready"))
     return [version_data(v, p) for v, p in db.execute(stmt.order_by(PaperVersion.created_at.desc()))]
@@ -309,8 +335,17 @@ def inspect_upload(file, suffix: str, max_mb: int) -> tuple[int, str]:
 @app.post("/api/corpora/{corpus_id}/papers", status_code=202)
 def upload(corpus_id: str, user: CurrentUser, db: DB, file: UploadFile = File(...), title: str = Form(""),
            paper_id: str | None = Form(None), folder: str = Form(""), tags: str = Form(""),
+           draft_effective_on: str | None = Form(None),
            idempotency_key: Annotated[str | None, Header(min_length=8, max_length=128)] = None):
     require_role(db, corpus_id, user.id, "editor")
+    if draft_effective_on:
+        from datetime import date
+        if not paper_id or not publications.installed(db):
+            raise DomainError("草案需要指定现有文档并升级到 0024", 409)
+        try:
+            draft_effective_on = date.fromisoformat(draft_effective_on).isoformat()
+        except ValueError:
+            raise DomainError("请输入有效的生效日期") from None
     filename = Path((file.filename or "document.pdf").replace("\\", "/")).name[:255]
     metadata = DocumentUpdate(title=title.strip() or Path(filename).stem,
                               folder=folder, tags=[t.strip() for t in tags.split(",") if t.strip()])
@@ -322,7 +357,8 @@ def upload(corpus_id: str, user: CurrentUser, db: DB, file: UploadFile = File(..
         raise DomainError("支持 PDF、DOCX、Markdown、TXT、CSV/TSV、JSON/JSONL、HTML 和 XLSX")
 
     def request_fingerprint(file_sha):
-        return digest([corpus_id, paper_id, filename, metadata.model_dump(), file_sha])
+        parts = [corpus_id, paper_id, filename, metadata.model_dump(), file_sha]
+        return digest([*parts, draft_effective_on] if draft_effective_on else parts)
 
     def find_replayed_upload(request_sha):
         if idempotency_key is None:
@@ -387,6 +423,11 @@ def upload(corpus_id: str, user: CurrentUser, db: DB, file: UploadFile = File(..
                               .execution_options(populate_existing=True))
             if not paper or paper.corpus_id != corpus_id or paper.deleted:
                 raise DomainError("指定文档不存在或不属于当前知识库", 404)
+        if draft_effective_on:
+            base = impact_module._current_version(db, paper.id)
+            if not base:
+                raise DomainError("当前文档没有可用基准版本", 409)
+            base_event = publications.observe_existing(db, base)
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
@@ -401,6 +442,10 @@ def upload(corpus_id: str, user: CurrentUser, db: DB, file: UploadFile = File(..
                            upload_request_sha256=request_sha if idempotency_key else None)
     db.add(version)
     try:
+        if draft_effective_on:
+            db.flush()
+            db.add(PolicyDraft(version_id=version.id, base_id=base.id, base_event=base_event.id,
+                               author_id=user.id, effective_on=draft_effective_on))
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -431,7 +476,8 @@ def retry_version(version_id: str, user: CurrentUser, db: DB):
     if paper.deleted or version.status != "failed":
         raise DomainError("仅失败的入库任务可以重试", 409)
     admit_job(db, settings)
-    version.status, version.error, version.lease_until = "uploaded", None, None
+    transition_task(version, "uploaded")
+    version.error, version.lease_until = None, None
     version.queued_at = datetime.now(timezone.utc)
     db.commit()
     return version_data(version, paper)
@@ -446,7 +492,7 @@ def reindex_version(version_id: str, user: CurrentUser, db: DB):
     if paper.deleted or version.status != "ready":
         raise DomainError("请等待当前入库结束", 409)
     admit_job(db, settings)
-    version.status = "uploaded"
+    transition_task(version, "uploaded")
     version.queued_at = datetime.now(timezone.utc)
     db.commit()
     return version_data(version, paper)
@@ -608,7 +654,7 @@ def history(corpus_id: str, user: CurrentUser, db: DB, response: Response,
             cursor: Annotated[str | None, Query(max_length=200)] = None):
     owned(db, Corpus, corpus_id, user.id)
     query = select(QuestionRun).join(Snapshot).where(
-        Snapshot.corpus_id == corpus_id, QuestionRun.owner_id == user.id)
+        Snapshot.corpus_id == corpus_id, QuestionRun.owner_id == user.id, QuestionRun.review_case_id.is_(None))
     rows, next_cursor = page_of(query, QuestionRun, db, limit, cursor)
     if next_cursor:
         response.headers["X-Next-Cursor"] = next_cursor
@@ -640,7 +686,9 @@ def cancel(run_id: str, user: CurrentUser, db: DB):
     run = owned(db, QuestionRun, run_id, user.id)
     db.refresh(run, with_for_update=True)
     if run.status not in TERMINAL:
-        run.cancel_requested, run.status, run.lease_until = True, "cancelled", None
+        run.cancel_requested = True
+        transition_task(run, "cancelled")
+        run.lease_until = None
         emit(db, run.id, run.attempt, "cancelled", {"message": "已取消；进行中的模型请求结束后停止后续节点"})
         db.commit()
     return run_data(db, run, user.id)
@@ -725,7 +773,18 @@ def trace(run_id: str, user: CurrentUser, db: DB):
                                  RunEvent.kind == "node_finished").order_by(RunEvent.seq))]
     provider_events = [{"attempt": e.attempt, **e.payload} for e in db.scalars(select(RunEvent).where(
         RunEvent.run_id == run_id, RunEvent.kind == "provider_http").order_by(RunEvent.seq))]
-    return {"request_id": run.id, "retrievals": retrievals, "model_calls": calls, "nodes": nodes,
+    decisions = [{
+        "seq": e.seq, "attempt": e.attempt, "kind": e.kind, "created_at": e.created_at.isoformat(),
+        **e.payload,
+    } for e in db.scalars(select(RunEvent).where(
+        RunEvent.run_id == run_id,
+        RunEvent.kind.in_(("retrieval_recall", "retrieval_selection", "evidence_decision",
+                           "context_selection", "local_rerank_degraded", "retriever", "evidence_gate",
+                           "evidence_gate_expanded", "routing", "answer_outcome", "path_decision", "path_fallback")),
+    ).order_by(RunEvent.seq))]
+    return {"request_id": run.id, "retrievals": retrievals, "decisions": decisions,
+            "timeline": timeline(db, run, snapshot),
+            "model_calls": calls, "nodes": nodes,
             "external_tool_calls": [{"id": c.id, "server_id": c.server_id, "tool_name": c.tool_name,
                                       "arguments": c.arguments, "status": c.status, "result": c.result}
                                      for c in db.scalars(select(MCPInvocation).where(
@@ -756,29 +815,33 @@ def pending_answer_reviews(corpus_id: str, user: CurrentUser, db: DB, response: 
     return [{"run": run_data(db, run, user.id)} for run in runs]
 
 
-def _reviewable_answer(db, answer_id: str, user_id: str):
+def _reviewable_answer(db, answer_id: str, user_id: str, *, preview=False):
     """Published answer plus the corpus that owns its snapshot, for editor checks."""
     answer = db.get(AnswerRevision, answer_id)
     if not answer:
         raise DomainError("答案不存在", 404)
     run = db.get(QuestionRun, answer.run_id)
+    if not run or run.review_case_id:
+        raise DomainError("复测答案不参与制度影响复核", 404)
     snapshot = db.get(Snapshot, run.snapshot_id) if run else None
     if not snapshot:
         raise DomainError("答案不存在", 404)
     require_role(db, snapshot.corpus_id, user_id, "editor")
+    if run.status != "completed" and not preview:
+        raise DomainError("答案尚未发布，不能发起变更操作", 409)
     return answer, snapshot.corpus_id, run
 
 
 @app.get("/api/corpora/{corpus_id}/answer-impacts")
-def answer_impacts(corpus_id: str, user: CurrentUser, db: DB):
+def answer_impacts(corpus_id: str, user: CurrentUser, db: DB, include_unchanged: bool = False):
     """Published answers whose bound document version changed after publication."""
     require_role(db, corpus_id, user.id, "editor")
-    return impact_module.detect(db, corpus_id)
+    return impact_module.detect(db, corpus_id, include_unchanged=include_unchanged)
 
 
 @app.get("/api/answers/{answer_id}/impact/{paper_id}")
 def answer_impact(answer_id: str, paper_id: str, user: CurrentUser, db: DB):
-    answer, _, _ = _reviewable_answer(db, answer_id, user.id)
+    answer, _, _ = _reviewable_answer(db, answer_id, user.id, preview=True)
     return impact_module.detail(db, answer.id, paper_id)
 
 
@@ -806,6 +869,14 @@ def start_impact_revision(answer_id: str, paper_id: str, user: CurrentUser, db: 
     revision = impact_module.start_revision(db, answer, paper_id, user.id, settings)
     db.commit()
     return run_data(db, revision, user.id)
+
+
+@app.post("/api/answers/{answer_id}/impact/{paper_id}/boundary", status_code=202)
+def confirm_boundary(answer_id: str, paper_id: str, body: BoundaryConfirmation, user: CurrentUser, db: DB):
+    answer, _, _ = _reviewable_answer(db, answer_id, user.id)
+    ids = impact_module.confirm_pair(db, answer, paper_id, user.id, settings, body.impact_sha256)
+    db.commit()
+    return {"run_ids": ids}
 
 
 @app.get("/api/answers/{answer_id}")
@@ -838,6 +909,8 @@ def answer_approval(answer_id: str, user: CurrentUser, db: DB):
 
 @app.post("/api/answers/{answer_id}/approval")
 def decide_answer(answer_id: str, body: AnswerApprovalCreate, user: CurrentUser, db: DB):
+    if db.get_bind().dialect.name == "sqlite":
+        lock_workload(db)
     answer = db.get(AnswerRevision, answer_id)
     if not answer:
         raise DomainError("答案不存在", 404)
@@ -874,14 +947,14 @@ def decide_answer(answer_id: str, body: AnswerApprovalCreate, user: CurrentUser,
                                   reviewer_id=user.id, decision=body.decision,
                                   answer_sha256=current_hash, reason=reason)
     if body.decision == "accept":
-        experience = AcceptedAnswerExperience(
-            id=uid(), run_id=run.id, answer_id=answer.id, corpus_id=snapshot.corpus_id,
-            reviewer_id=user.id, answer_sha256=current_hash, question=run.question)
-        db.add(experience)
-        run.status = "completed"
-        event_kind, message = "completed", "答案已通过人工审核"
+        if not run.review_case_id:
+            db.add(AcceptedAnswerExperience(
+                id=uid(), run_id=run.id, answer_id=answer.id, corpus_id=snapshot.corpus_id,
+                reviewer_id=user.id, answer_sha256=current_hash, question=run.question))
+        transition_task(run, "completed")
+        event_kind, message = "completed", "复测已通过人工审核" if run.review_case_id else "答案已通过人工审核"
     else:
-        run.status = "rejected"
+        transition_task(run, "rejected")
         event_kind, message = "rejected", "答案已拒绝并记录理由；可在原快照上新建重试"
     db.add(record)
     emit(db, run.id, run.attempt, event_kind, {"message": message, "answer_sha256": current_hash})
@@ -969,6 +1042,18 @@ def recording(run_id: str, user: CurrentUser, db: DB):
 from app.api.team_api import router as team_router  # noqa: E402
 
 app.include_router(team_router)
+
+from app.api.review_cases_api import router as review_cases_router  # noqa: E402
+
+app.include_router(review_cases_router)
+
+from app.api.review_batches_api import router as review_batches_router  # noqa: E402
+
+app.include_router(review_batches_router)
+
+from app.api.evolution_api import router as evolution_router  # noqa: E402
+
+app.include_router(evolution_router)
 
 from app.api.extensions_api import router as extensions_router  # noqa: E402
 

@@ -32,6 +32,7 @@ LOCATORS = (
 CLAUSE = re.compile(r"\band\b|\bbut\b|\bwhereas\b|\bwhile\b|[;；。\n]|\.(?!\d)", re.I)
 COUNT_CLASSIFIERS = (
     "个", "只", "艘", "台", "份", "张", "件", "名", "人", "条", "本", "册", "套", "枚", "辆", "支", "枝",
+    "匹",
 )
 UNITS = {
     "number": ("number", Decimal(1), ("number", "score", "分")),
@@ -46,12 +47,13 @@ UNITS = {
     "MiB": ("memory", Decimal(1048576), ("MiB",)),
     "GiB": ("memory", Decimal(1073741824), ("GiB",)),
     "斤": ("jin", Decimal(1), ("斤",)),
+    "斛": ("hu", Decimal(1), ("斛",)),
     "日": ("days", Decimal(1), ("日", "天")),
     "count": ("number", Decimal(1), ("count", "次", "回", "回合", "番", "合")),
     **{unit: (unit, Decimal(1), (unit,)) for unit in COUNT_CLASSIFIERS},
 }
 COUNT_UNITS = frozenset((*COUNT_CLASSIFIERS, "count"))
-CHINESE_QUANTITY_UNITS = COUNT_UNITS | {"斤", "日"}
+CHINESE_QUANTITY_UNITS = COUNT_UNITS | {"斤", "日", "斛"}
 UNIT_ALIASES = sorted(
     ((alias.casefold(), key) for key, (_, _, aliases) in UNITS.items() if key != "number" for alias in aliases),
     key=lambda pair: -len(pair[0]),
@@ -75,6 +77,21 @@ NAMED_PHRASE = re.compile(
 LATIN_UNIT = re.compile(r"\s*[A-Za-zµμ%％°]+(?:[²³]|\^\d+)?(?:/[A-Za-zµμ]+(?:[²³]|\^\d+)?)?")
 SYMBOLIC_BOUND = re.compile(r"(?:[<>]=?|[≤≥≈~～])\s*$")
 NONZERO_CHINESE_DIGIT = r"[一二三四五六七八九两]"
+SHARED_SCALE = re.compile(rf"{NONZERO_CHINESE_DIGIT}、{NONZERO_CHINESE_DIGIT}[十百千万亿]")
+SPARSE_IDIOM = re.compile(r"(?<![零〇一二三四五六七八九十百千万亿两])(?:百|千|万)(?:无|不存)一二(?![零〇一二三四五六七八九十百千万亿两])")
+LITERAL_PAIR = re.compile(
+    rf"(?:{CHINESE_NUMERAL}日{CHINESE_NUMERAL}夜[\u4e00-\u9fff]{{0,16}}|"
+    rf"{CHINESE_NUMERAL}余[万亿]|一人一[\u4e00-\u9fff]{{1,8}})"
+)
+END_OF_PHRASE = re.compile(r"[\s，。；、！？：,.;”」’』）]|$")
+QUOTED_LIST = re.compile(
+    r"(?P<count>[两二三四五六七八九2-9])(?:件|项)(?:事|喜事|事情|要点|结论|理由|原因|建议|内容)"
+    r"(?:分别)?(?:是|为|包括|[：:])\s*(?P<items>“[^”\n]+”(?:\s*[、和与及，]\s*“[^”\n]+”)+)"
+    r"(?=[。！？；\n]|$)"
+)
+DAY_BOUNDARY = r"(?![之以]?[内外前后]|起|至|到|为限)"
+NEXT_DAY = re.compile(r"第[二2][天日]" + DAY_BOUNDARY)
+NEXT_DAY_SOURCE = re.compile(r"(?<![非不])(?:明日|明天|次日|翌日|次天|翌天|第二[日天])" + DAY_BOUNDARY)
 AMBIGUOUS_COUNT = re.compile(
     rf"(?:{NONZERO_CHINESE_DIGIT}{{2}}[十百千万亿]?|{CHINESE_NUMERAL}[百千万亿]{NONZERO_CHINESE_DIGIT})"
 )
@@ -105,7 +122,7 @@ class Quantity(NamedTuple):
 
 class VerbatimQuantity(NamedTuple):
     quote: str
-    value: Decimal
+    value: Decimal | None
     positions: frozenset[tuple[int, int]]
 
 
@@ -170,8 +187,9 @@ def adjacent_unit(text, match):
             suffix = COUNT_SUFFIX.match(rest)
             if unit == "日" and not suffix:
                 suffix = DAY_BOUND_SUFFIX.match(rest)
-            if prefix or infix or suffix or AMBIGUOUS_COUNT.fullmatch(match.group()):
-                start = prefix.start() if prefix else match.start()
+            shared = SHARED_SCALE.fullmatch(text, max(0, match.start() - 2), match.end())
+            if prefix or infix or suffix or shared or AMBIGUOUS_COUNT.fullmatch(match.group()):
+                start = prefix.start() if prefix else shared.start() if shared else match.start()
                 end = unit_start + len(alias) + (suffix.end() if suffix else 0)
                 return unit, text[start:end]
         return unit, ""
@@ -251,6 +269,9 @@ def verbatim_positions(text, quote, number):
         item = mentions.get(span)
         if item is None or RANGE_PREFIX.search(text, 0, item.start() + item.group().startswith("-")):
             continue
+        shared = SHARED_SCALE.fullmatch(text, max(0, item.start() - 2), item.end())
+        if shared and shared.start() < found.start():
+            continue
         prefix = COUNT_PREFIX.search(text, 0, item.start()) or SYMBOLIC_BOUND.search(text, 0, item.start())
         tail = text[item.end():]
         latin_unit = LATIN_UNIT.match(tail)
@@ -267,6 +288,72 @@ def verbatim_positions(text, quote, number):
 
 def check_verbatim_number(quote, text, source_quotes):
     mentions = number_mentions(quote)
+    # A character count accompanying an inscription describes the quoted
+    # string. Verify its length without interpreting its words as measurements.
+    inscription = re.fullmatch(rf'“([\u4e00-\u9fff]{{1,60}})”({CHINESE_NUMERAL})字', quote)
+    if inscription:
+        if (len(inscription[1]) != numeric_value(inscription[2]) or quote not in text
+                or not any(quote in source for source in source_quotes)):
+            raise ValueError("题字及字数须与原文逐字一致")
+        return VerbatimQuantity(quote, None, frozenset(
+            (m.start() + v.start(), m.start() + v.end())
+            for m in re.finditer(re.escape(quote), text) for v in mentions))
+    # Composite durations, split character readings and literary estimates
+    # have no single scalar. Only cover the original, fully bound spans.
+    if mentions:
+        word = mentions[0].group()
+        phrase = quote[mentions[0].start():].rstrip("。；，")
+        pair = len(mentions) == 2 and LITERAL_PAIR.fullmatch(phrase)
+        estimate = (len(mentions) == 1 and AMBIGUOUS_COUNT.fullmatch(word)
+                    and re.fullmatch(rf"{word}[根枚名只个人件匹条日年岁里]", phrase))
+        bare = (len(mentions) == 1 and re.fullmatch(rf"{CHINESE_NUMERAL}[万亿]", phrase)
+                and re.search(r"(?:粮|米|兵|钱|粟|众)$", quote[:mentions[0].start()]))
+        if pair or estimate or bare:
+            def bound_spans(value):
+                valid = [verbatim_positions(value, quote, number) for number in mentions]
+                for found in re.finditer(re.escape(quote), value):
+                    start = found.start()
+                    spans = [(start + m.start(), start + m.end()) for m in mentions]
+                    if not all(pos in allowed for pos, allowed in zip(spans, valid)):
+                        continue
+                    if (bare or phrase.endswith(("余万", "余亿"))) and not END_OF_PHRASE.match(value, found.end()):
+                        continue
+                    if phrase.startswith("一人一") and not END_OF_PHRASE.match(value, found.end()):
+                        continue
+                    yield from spans
+
+            positions = frozenset(bound_spans(text))
+            if not positions or not any(any(bound_spans(source)) for source in source_quotes):
+                raise ValueError("复合数量或概数须完整逐字对应原文，不能截取数词或删去单位")
+            return VerbatimQuantity(quote, None, positions)
+    # Idiomatic scarcity has no scalar value. Bind the whole phrase to the
+    # requested source, never interpret its last two characters as twelve.
+    idiom = SPARSE_IDIOM.search(quote)
+    if idiom and len(mentions) == 2:
+        def literal_positions(value):
+            return [m for m in SPARSE_IDIOM.finditer(value)
+                    if m.group() == idiom.group() and m.start() >= idiom.start()
+                    and value.startswith(quote, m.start() - idiom.start())]
+
+        matches = literal_positions(text)
+        if not matches or not any(literal_positions(source) for source in source_quotes):
+            raise ValueError("概数惯用语必须逐字对应本论点的支持原文")
+        return VerbatimQuantity(quote, None, frozenset(
+            (m.start() - idiom.start() + number.start(), m.start() - idiom.start() + number.end())
+            for m in matches for number in mentions))
+    # A pair sharing a magnitude is a literal range, never a scalar operand.
+    if len(mentions) == 2 and SHARED_SCALE.fullmatch(quote[mentions[0].start():mentions[1].end()]):
+        def range_positions(value):
+            left, right = (verbatim_positions(value, quote, m) for m in mentions)
+            offset = mentions[1].start() - mentions[0].start()
+            starts = {a[0] for a in left} & {b[0] - offset for b in right}
+            return frozenset({a for a in left if a[0] in starts} |
+                             {b for b in right if b[0] - offset in starts})
+
+        positions = range_positions(text)
+        if not positions or not any(range_positions(source) for source in source_quotes):
+            raise ValueError("并列概数必须保留原文的两个数词及共同量级")
+        return VerbatimQuantity(quote, None, positions)
     if len(mentions) != 1:
         raise ValueError("逐字数值摘录需要包含一个可定位的数词")
     number = mentions[0]
@@ -303,6 +390,15 @@ def verbatim_number_checks(claim, supports):
         excerpt = binding["quote"]
         if excerpt not in source:
             raise ValueError("逐字数值的引文须来自指定的支持证据")
+        # A model may put an ordinary citation in the numeric field. It can
+        # supply no numeric coverage, even if the paraphrase shares its words.
+        if not claim.get("numeric_checks") and not any(
+            NUMBER.search(part) or CHINESE_NUMBER.search(part) or UNSUPPORTED_NUMBER.search(part)
+            for part in (text, excerpt, *claim.get("conditions", []))
+        ):
+            if any(re.search(r"[^\W_]{2}", excerpt[m.b:m.b + m.size])
+                   for m in SequenceMatcher(None, text, excerpt, autojunk=False).get_matching_blocks()):
+                continue
         quote = excerpt if excerpt in text else shared_numeric_phrase(text, excerpt)
         if not quote and verified_names:
             # An extra excerpt describing the surrounding narrative provides
@@ -310,6 +406,46 @@ def verbatim_number_checks(claim, supports):
             continue
         records.append(check_verbatim_number(quote or excerpt, text, (source,)))
     return records
+
+
+def distributive_report(check, claim, supports, record):
+    """Bind a per-container capacity to the preceding stock in the same sentence."""
+    if len(check["facts"]) != 1:
+        return False
+    fact = check["facts"][0]
+    source = supports.get(fact["evidence_id"], "")
+    statement = check["statement"].rstrip("。")
+    match = re.fullmatch(
+        rf"每(?P<unit>[囷仓袋箱桶])(?P<grain>[米粮粟])?(?:的?容量)?(?:各|共)?(?:为|是|计|有|装有|装)?"
+        rf"(?P<size>{CHINESE_NUMERAL}斛)", statement)
+    if not match or fact["conditions"] or not re.search(
+        r"(?:^|[，,；;。])\s*" + re.escape(statement) + r"(?=[，,；;。]|$)", claim["text"]
+    ):
+        return False
+    unit, size = match["unit"], match["size"]
+    if (record.quote not in (size, "各" + size) or record.quote not in fact["quote"] or fact["quote"] not in source
+            or any(item["unit"] != "斛" or numeric_value(item["value"]) != record.value for item in (check, fact))):
+        return False
+    # The model can attach the container to either the subject or the metric.
+    subject, metric = fact["subject"], fact["metric"]
+    stocks = list(re.finditer(rf"{CHINESE_NUMERAL}{unit}(?P<grain>米|粮|粟)[，,]?各{size}(?=[，。；、\s]|$)", source))
+    if len(stocks) != 1:
+        return False
+    stock = stocks[0]
+    if match["grain"] and match["grain"] != stock["grain"]:
+        return False
+    # Split the quantity description from an optional owner. The owner, if
+    # supplied, must be the one immediately before this stock in the source.
+    per = "每" + unit
+    if per not in subject + metric or any(v in subject + metric for v in ("总计", "总量", "合计")):
+        return False
+    field = metric.removeprefix(per).removeprefix(stock["grain"])
+    if field not in {"容量", "数量", "量", "容积", "所盛", ""}:
+        return False
+    owner = subject.removesuffix(stock["grain"]).removesuffix(per).removesuffix("的")
+    if not owner:
+        return subject in {per, per + stock["grain"], stock["grain"]}
+    return source[:stock.start()].endswith(owner + "有")
 
 
 def check_verbatim_report(check, claim, supports, records):
@@ -322,6 +458,22 @@ def check_verbatim_report(check, claim, supports, records):
         return False
     record = candidates[0]
     parsed = quantities(record.quote)
+    if distributive_report(check, claim, supports, record):
+        return True
+    if (len(parsed) == 1 and parsed[0].unit == "匹" and not parsed[0].qualified_text
+            and len(check["facts"]) == 1 and check["unit"] == "匹"):
+        fact = check["facts"][0]
+        action = record.quote[:parsed[0].match.start()]
+        actor = fact["subject"].removesuffix(action)
+        source = supports.get(fact["evidence_id"], "")
+        if (actor and action.endswith("马") and fact["subject"] == actor + action
+                and fact["metric"] == "数量" and fact["unit"] == "匹" and not fact["conditions"]
+                and record.quote in check["statement"] and check["statement"] in claim["text"]
+                and record.quote in fact["quote"] and fact["quote"] in source
+                and all(numeric_value(item["value"]) == record.value for item in (fact, check))
+                and all(re.search(re.escape(actor) + r"[^。！？；\n]{0,40}" + re.escape(record.quote), value)
+                        for value in (source, claim["text"]))):
+            return True
     if parsed and not parsed[0].qualified_text and parsed[0].unit != "number":
         return False
     if any(numeric_value(item["value"]) != record.value for item in (check, *check["facts"])):
@@ -373,7 +525,7 @@ def fact_value(fact, sources, support_ids):
             continue
         clause = local_clause(full, item.match)
         if (quote_content not in clause or not contains(clause, fact["subject"]) or
-                not metric_present(clause, fact["metric"])):
+                not fact_metric_present(clause, fact)):
             continue
         if len(quantities(clause)) != 1:
             continue
@@ -386,6 +538,17 @@ def fact_value(fact, sources, support_ids):
     if len(bindings) != 1:
         raise ValueError("原文中的对象、指标、数值或单位无法唯一配对；需提供更清晰的原文")
     return bindings[0]
+
+
+def fact_metric_present(text, fact):
+    if fact["unit"] == "匹" and fact["metric"].endswith("数量"):
+        label = fact["metric"][:-2]
+        if label and re.search(re.escape(label) + rf"\s*(?:{CHINESE_NUMERAL}|\d+)\s*匹", text):
+            return True
+    # "行粮十万斛" states a quantity without spelling out the generic metric 数量.
+    if fact["metric"] == "数量" and canonical_unit(fact["unit"]) == "斛":
+        return bool(re.search(re.escape(fact["subject"]) + rf"\s*(?:{CHINESE_NUMERAL}|\d+)\s*斛", text))
+    return metric_present(text, fact["metric"])
 
 
 def comparable(facts, sources):
@@ -444,8 +607,15 @@ def check_numeric(check, claim, sources, support_ids):
         raise ValueError(f"输出单位「{check['unit']}」尚不支持程序校验")
     facts = check["facts"]
     values = [fact_value(fact, sources, support_ids) for fact in facts]
+    if operation == "reported" and unit == "匹" and len(facts) == 1:
+        # Short statements may omit a subject immediately preceding the
+        # reported action. Allow only that subject and its validated conditions.
+        fact = facts[0]
+        expanded = fact["subject"] + "".join(fact["conditions"]) + statement
+        if claim["text"].startswith(expanded):
+            statement = expanded
     for fact in facts:
-        if not contains(statement, fact["subject"]) or not metric_present(statement, fact["metric"]):
+        if not contains(statement, fact["subject"]) or not fact_metric_present(statement, fact):
             raise ValueError("论点中的对象或指标未与原文数值绑定；对象保留原文名称")
         declared_text = " ".join([statement, *claim.get("conditions", [])])
         if any(not condition_present(declared_text, condition) for condition in fact["conditions"]):
@@ -497,6 +667,65 @@ def check_numeric(check, claim, sources, support_ids):
     return statement
 
 
+RELEASE_LABEL = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<name>[A-Z][A-Za-z0-9_+-]{2,40})\s+[vV]?(?P<release>\d+(?:\.\d+){1,3})(?![\d.])"
+)
+METRIC_NAMES = frozenset(m for group in METRICS for m in group)
+
+
+def release_positions(text, titles):
+    """Match a document identifier only at its exact occurrence, never a free-standing quantity."""
+    positions = set()
+    for title in titles:
+        label = RELEASE_LABEL.match(title)
+        if not label or label["name"].casefold() in METRIC_NAMES:
+            continue
+        if title[label.end():].strip() and not re.match(r"[\s:：·（(]", title[label.end():]):
+            continue
+        for found in RELEASE_LABEL.finditer(text):
+            if found.group() != label.group():
+                continue
+            # Only version/attribution contexts. A measured value with a unit must
+            # still pass the usual numerical checks, even if it equals the release.
+            if not re.match(r"\s*(?:$|的|文档|版本|版|中|下|[，。）》])", text[found.end():]):
+                continue
+            positions.add(found.span("release"))
+    return positions
+
+
+def supported_next_days(text, sources):
+    """Require a shared action or destination near the date, not just a date in the passage."""
+    def event_terms(sentence, end):
+        tail = re.split(r"[。！？；\n]", sentence[end:end + 32], maxsplit=1)[0]
+        return set(re.findall(r"(?=([\u4e00-\u9fff]{2}))", tail))
+
+    for mention in NEXT_DAY.finditer(text):
+        terms = event_terms(text, mention.end())
+        if terms and any(terms & event_terms(source, date.end())
+                         for source in sources for date in NEXT_DAY_SOURCE.finditer(source)):
+            yield mention.start() + 1
+
+
+def quoted_list_positions(text, supports):
+    """Check the count of the answer's distinct quoted items, not a source measurement."""
+    for group in re.finditer(r"(?P<count>[两二三四五六七八九])个儿子[：:，]"
+                             r"(?P<items>长子[^。；！？\n]{2,80})(?=[。；！？\n]|$)", text):
+        items = group["items"]
+        ranks = "长次三四五六七八九"[:int(numeric_value(group["count"]))]
+        pattern = r"[、，,]".join(rank + r"子([\u4e00-\u9fff]{1,4})" for rank in ranks)
+        names = re.fullmatch(pattern, items)
+        if names and len(set(names.groups())) == len(ranks) and any(
+            re.search(re.escape(items) + r"(?=[。；！？\s]|，(?![三四五六七八九]子)|$)", s) for s in supports
+        ):
+            yield group.span("count")
+    for group in QUOTED_LIST.finditer(text):
+        items = re.findall(r"“([^”]+)”", group["items"])
+        if len(items) != numeric_value(group["count"]) or len(set(map(normalized, items))) != len(items):
+            continue
+        if all(len(item.strip()) >= 2 and any(item in s for s in supports) for item in items):
+            yield group.span("count")
+
+
 def numeric_issues(claim, sources):
     issues, checked_statements, checked_conditions = [], [], set()
     if UNSUPPORTED_NUMBER.search(" ".join([claim["text"], *claim.get("conditions", [])])):
@@ -504,12 +733,22 @@ def numeric_issues(claim, sources):
                        "message": "该数值记法尚不支持程序核对，请改用明确十进制数值或标记缺口"})
     support_ids = {e["evidence_id"] for e in claim["evidence"] if e["relation"] == "supports"}
     supports = {evidence_id: sources[evidence_id]["quote"] for evidence_id in support_ids & sources.keys()}
+    titles = {sources[key].get("snapshot_title") for key in supports} - {None, ""}
     try:
         verbatim = verbatim_number_checks(claim, supports)
     except (ValueError, InvalidOperation) as exc:
         verbatim = []
         issues.append({"claim_id": claim["id"], "type": "numeric_mismatch", "message": str(exc)})
     covered_positions = {position for record in verbatim for position in record.positions}
+    covered_positions.update(quoted_list_positions(claim["text"], supports.values()))
+    for phrase in SPARSE_IDIOM.finditer(claim["text"]):
+        if not any(m.group() == phrase.group() for s in supports.values() for m in SPARSE_IDIOM.finditer(s)):
+            issues.append({"claim_id": claim["id"], "type": "numeric_mismatch",
+                           "message": "概数惯用语与支持原文不一致"})
+    for pair in SHARED_SCALE.finditer(claim["text"]):
+        if not any(pair.group() in source for source in supports.values()):
+            issues.append({"claim_id": claim["id"], "type": "numeric_mismatch",
+                           "message": "并列概数与支持原文不一致"})
     for check in claim.get("numeric_checks", []):
         try:
             with localcontext() as context:
@@ -531,8 +770,13 @@ def numeric_issues(claim, sources):
                 message = str(mismatch)
             issues.append({"claim_id": claim["id"], "type": "comparison_mismatch" if
                            check["operation"] != "reported" else "numeric_mismatch", "message": message})
+    releases = release_positions(claim["text"], titles)
+    next_days = set(supported_next_days(claim["text"], supports.values()))
     for value, unit, match, qualified_text in quantities(claim["text"]):
-        if match.span() in covered_positions:
+        if unit == "日" and match.start() in next_days and not qualified_text:
+            continue
+        if match.span() in covered_positions or any(start <= match.start() and match.end() <= end
+                                                   for start, end in releases):
             continue
         if qualified_text:
             # The prompt already requires qualified counts to quote the source as written.
@@ -547,7 +791,10 @@ def numeric_issues(claim, sources):
             issues.append({"claim_id": claim["id"], "type": "numeric_mismatch",
                            "message": f"数值 {value}（{unit}）缺少已通过的原文绑定和程序校验"})
     for condition in claim.get("conditions", []):
-        for value, unit, _, qualified in quantities(condition):
+        releases = release_positions(condition, titles)
+        for value, unit, match, qualified in quantities(condition):
+            if any(start <= match.start() and match.end() <= end for start, end in releases):
+                continue
             if (qualified or normalized(condition) not in checked_conditions or
                     not any((value, unit) in allowed for _, allowed in checked_statements)):
                 issues.append({"claim_id": claim["id"], "type": "numeric_mismatch",

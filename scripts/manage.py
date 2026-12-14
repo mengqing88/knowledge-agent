@@ -14,7 +14,7 @@ if hasattr(sys.stdout, "reconfigure"):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["api", "worker", "doctor", "preflight", "migrate", "migrate-vectors",
-                                            "init-admin", "celery", "beat"])
+                                            "cleanup-vectors", "init-admin", "celery", "beat"])
     args, rest = parser.parse_known_args()
     sys.argv = [sys.argv[0], *rest]
     if args.command == "api":
@@ -23,7 +23,7 @@ def main():
     elif args.command == "worker":
         from app.jobs.worker import main as worker
         worker()
-    elif args.command in ("doctor", "preflight", "migrate-vectors"):
+    elif args.command in ("doctor", "preflight", "migrate-vectors", "cleanup-vectors"):
         from app.cli import main as cli
         sys.argv.insert(1, args.command)
         return cli()

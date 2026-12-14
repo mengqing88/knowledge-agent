@@ -1,9 +1,9 @@
 from datetime import timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -51,7 +51,7 @@ from app.core.schemas import (
 )
 from app.integrations.personal_endpoint import normalize_endpoint
 from app.jobs.metrics import service_metrics
-from app.jobs.services import TERMINAL, create_run, emit, owned, run_data
+from app.jobs.services import TERMINAL, create_run, emit, owned, run_data, transition_task
 from app.knowledge import retention as retention_module
 
 router = APIRouter()
@@ -219,7 +219,9 @@ def remove_member(corpus_id: str, user_id: str, db: DB, user: CurrentUser):
     for run in db.scalars(select(QuestionRun).join(Snapshot).where(
             Snapshot.corpus_id == corpus_id, QuestionRun.owner_id == user_id,
             QuestionRun.status.in_(["queued", "running"])).with_for_update()):
-        run.cancel_requested, run.status, run.lease_until = True, "cancelled", None
+        run.cancel_requested = True
+        transition_task(run, "cancelled")
+        run.lease_until = None
         emit(db, run.id, run.attempt, "cancelled", {"message": "知识库访问权限已被撤销"})
     db.commit()
     return {"message": "成员已移除"}
@@ -245,14 +247,19 @@ def delete_document(paper_id: str, db: DB, user: CurrentUser):
         raise DomainError("文档不存在", 404)
     require_role(db, paper.corpus_id, user.id, "editor")
     paper.deleted = True
-    db.execute(update(PaperVersion).where(
-        PaperVersion.paper_id == paper_id,
-        PaperVersion.status.in_(("uploaded", "parsing", "indexing")),
-    ).values(
-        status="cancelled",
-        error="文档已移出知识库，入库任务已停止",
-        lease_until=None,
-    ))
+    from app.core.models import PolicyAudit
+    from app.knowledge.publications import installed
+    if installed(db):
+        from app.knowledge.policy_cache import queue_invalidation
+        queue_invalidation(db, paper, "delete:"+paper.id)
+        db.add(PolicyAudit(corpus_id=paper.corpus_id))
+    for version in db.scalars(select(PaperVersion).where(
+            PaperVersion.paper_id == paper_id,
+            PaperVersion.status.in_(("uploaded", "parsing", "indexing")),
+    ).with_for_update()):
+        transition_task(version, "cancelled")
+        version.error = "文档已移出知识库，入库任务已停止"
+        version.lease_until = None
     db.commit()
     return {"message": "文档已移出知识库，停止新检索；历史引用仍保留"}
 
@@ -261,6 +268,8 @@ def delete_document(paper_id: str, db: DB, user: CurrentUser):
 def replay(run_id: str, db: DB, user: CurrentUser,
            idempotency_key: Annotated[str, Header(min_length=8, max_length=128)]):
     previous = owned(db, QuestionRun, run_id, user.id)
+    if previous.review_case_id:
+        raise DomainError("请从个人复测案例或批次重新发起", 409, "use_review_case_retest")
     if previous.owner_id != user.id:
         raise DomainError("只有问题发起人可以重试", 403)
     if previous.status not in TERMINAL:
@@ -385,10 +394,11 @@ def retention_cleanup(corpus_id: str, body: RetentionCleanup, user: CurrentUser,
 
 
 @router.get("/api/corpora/{corpus_id}/service-metrics")
-def corpus_service_metrics(corpus_id: str, user: CurrentUser, db: DB, days: int = Query(7, ge=1, le=90)):
+def corpus_service_metrics(corpus_id: str, user: CurrentUser, db: DB, days: int = Query(7, ge=1, le=90),
+                           purpose: Literal["business", "revision", "retest"] = "business"):
     """Fixed-window service metrics. Every figure names its source and coverage.
 
     Admin only: these counts describe other members' runs as well as the caller's.
     """
     require_role(db, corpus_id, user.id, "admin")
-    return service_metrics(db, corpus_id, now() - timedelta(days=days))
+    return service_metrics(db, corpus_id, now() - timedelta(days=days), purpose, user.id)

@@ -10,6 +10,16 @@ class Circuits:
         self.lock = threading.Lock()
         self.states = {}
 
+    def defer(self, key, until):
+        """Remember a provider's rate window independently of transport failures."""
+        with self.lock:
+            state = self.states[key]
+            state["retry_at"] = max(state.get("retry_at", 0.), until)
+
+    def retry_at(self, key):
+        with self.lock:
+            return self.states[key].get("retry_at", 0.)
+
     def enter(self, key, cooldown):
         with self.lock:
             state = self.states.setdefault(key, {"failures": 0, "opened": None, "probe": False})

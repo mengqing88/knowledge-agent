@@ -4,6 +4,7 @@ export type ImpactDecision = 'reconfirmed' | 'revision_requested' | 'dismissed'
 
 export const REASON_LABELS: Record<string, string> = {
   version_changed: '文档已更新',
+  supplement_added: '新增补充文件',
   document_removed: '文档已移出',
 }
 /**

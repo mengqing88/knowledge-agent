@@ -273,6 +273,10 @@ class MemberPassword(StrictModel):
     password: str = Field(min_length=8, max_length=128)
 
 
+class BoundaryConfirmation(StrictModel):
+    impact_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class AnswerImpactDecision(StrictModel):
     decision: Literal["reconfirmed", "revision_requested", "dismissed"]
     impact_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")

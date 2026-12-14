@@ -37,7 +37,8 @@ export function watchRun(options: Options) {
   const arm = (ms: number, callback: () => void) => {clear(timer); timer = schedule(callback, ms)}
   const stop = () => {disposed = true; closeSource(); clear(timer); clear(recoveryTimer); recovery?.abort(); options.onConnection('closed')}
   function accept(items: RunEvent[]) {
-    const fresh = items.filter(item => item.seq > cursor).sort((a, b) => a.seq - b.seq)
+    const fresh = [...new Map(items.filter(item => item.seq > cursor).map(item => [item.seq, item])).values()]
+      .sort((a, b) => a.seq - b.seq)
     if (!fresh.length) return
     cursor = fresh.at(-1)!.seq
     options.onEvents(fresh)

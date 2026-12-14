@@ -114,6 +114,61 @@ class PaperVersion(Identity, Base):
     is_active: Mapped[bool] = mapped_column(default=True, server_default="true")
 
 
+class PolicyPublication(Identity, Base):
+    """Append-only system observation and business effective date, including rollbacks."""
+    __tablename__ = "policy_publications"
+    paper_id: Mapped[str] = mapped_column(ForeignKey("papers.id"), index=True)
+    version_id: Mapped[str] = mapped_column(ForeignKey("paper_versions.id"))
+    previous_id: Mapped[str | None] = mapped_column(ForeignKey("paper_versions.id"))
+    parse_id: Mapped[str | None] = mapped_column(String(40))
+    effective_on: Mapped[str] = mapped_column(String(10))
+    action: Mapped[str] = mapped_column(String(20))
+    actor_id: Mapped[str | None] = mapped_column(String(100))
+    note: Mapped[str] = mapped_column(Text, default="")
+    request_key: Mapped[str | None] = mapped_column(String(100), unique=True)
+
+
+class PolicyDraft(Identity, Base):
+    __tablename__ = "policy_drafts"
+    version_id: Mapped[str] = mapped_column(ForeignKey("paper_versions.id"), unique=True)
+    base_id: Mapped[str] = mapped_column(ForeignKey("paper_versions.id"))
+    base_event: Mapped[str | None] = mapped_column(String(40))
+    author_id: Mapped[str] = mapped_column(String(100))
+    effective_on: Mapped[str] = mapped_column(String(10))
+    status: Mapped[str] = mapped_column(String(24), default="draft")
+    report: Mapped[dict] = mapped_column(JSON, default=dict)
+    fingerprint: Mapped[str | None] = mapped_column(String(64))
+    decision: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class PolicyAudit(Identity, Base):
+    __tablename__ = "policy_audits"
+    corpus_id: Mapped[str] = mapped_column(ForeignKey("corpora.id"), index=True)
+    status: Mapped[str] = mapped_column(String(24), index=True, default="queued")
+    report: Mapped[dict] = mapped_column(JSON, default=dict)
+    decisions: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class PolicyOutbox(Identity, Base):
+    __tablename__ = "policy_outbox"
+    corpus_id: Mapped[str] = mapped_column(String(40))
+    paper_id: Mapped[str] = mapped_column(String(40))
+    event_id: Mapped[str] = mapped_column(String(80), unique=True)
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    retry_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class RoutingDecision(Identity, Base):
+    __tablename__ = "routing_decisions"
+    corpus_id: Mapped[str] = mapped_column(String(40), index=True)
+    actor_id: Mapped[str] = mapped_column(String(100))
+    scope: Mapped[str] = mapped_column(String(64))
+    action: Mapped[str] = mapped_column(String(20))
+    report: Mapped[dict] = mapped_column(JSON)
+    note: Mapped[str] = mapped_column(Text)
+
+
 class IngestionTiming(Identity, Base):
     """Per-attempt ingestion phase timings, so the metrics panel can explain latency.
 
@@ -168,6 +223,16 @@ class IndexRevision(Identity, Base):
     status: Mapped[str] = mapped_column(String(24))
 
 
+class PendingVectorCollection(Base):
+    __tablename__ = "pending_vector_collections"
+    __table_args__ = (Index("ix_pending_vector_collections_cleanup", "target_sha256", "cleanup_after"),)
+
+    index_revision_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    collection: Mapped[str] = mapped_column(String(120))
+    target_sha256: Mapped[str] = mapped_column(String(64))
+    cleanup_after: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class Chunk(Identity, Base):
     __tablename__ = "chunks"
     index_revision_id: Mapped[str] = mapped_column(ForeignKey("index_revisions.id"), index=True)
@@ -199,6 +264,8 @@ class QuestionRun(Identity, Base):
     snapshot_id: Mapped[str] = mapped_column(ForeignKey("snapshots.id"), index=True)
     question: Mapped[str] = mapped_column(Text)
     parent_run_id: Mapped[str | None] = mapped_column(ForeignKey("question_runs.id"))
+    review_case_id: Mapped[str | None] = mapped_column(
+        ForeignKey("review_cases.id", name="fk_question_runs_review_case", use_alter=True), index=True)
     mode: Mapped[str] = mapped_column(String(30), default="full_agent")
     idempotency_key: Mapped[str] = mapped_column(String(128))
     status: Mapped[str] = mapped_column(String(24), default="queued", index=True)
@@ -254,6 +321,8 @@ class AnswerRevision(Identity, Base):
     stop_reason: Mapped[str] = mapped_column(String(120))
     usage: Mapped[dict] = mapped_column(JSON)
     clarification: Mapped[str | None] = mapped_column(Text)
+    reference_evidence: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
+    memory_suggestions: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
 
 
 class AnswerClaim(Identity, Base):
@@ -282,6 +351,54 @@ class ReviewRecord(Identity, Base):
     answer_sha256: Mapped[str | None] = mapped_column(String(64))
     idempotency_key: Mapped[str | None] = mapped_column(String(128))
     __table_args__ = (UniqueConstraint("owner_id", "idempotency_key"),)
+
+
+class ReviewCase(Identity, Base):
+    __tablename__ = "review_cases"
+    feedback_id: Mapped[str] = mapped_column(ForeignKey("review_records.id"), unique=True)
+    answer_sha256: Mapped[str] = mapped_column(String(64))
+    snapshot_sha256: Mapped[str] = mapped_column(String(64))
+    standard: Mapped[dict] = mapped_column(JSON)
+
+
+class ReviewCaseDecision(Identity, Base):
+    __tablename__ = "review_case_decisions"
+    run_id: Mapped[str] = mapped_column(ForeignKey("question_runs.id"), unique=True)
+    answer_sha256: Mapped[str] = mapped_column(String(64))
+    verdict: Mapped[str] = mapped_column(String(24))
+    reason: Mapped[str] = mapped_column(Text)
+
+
+class ReviewBatch(Identity, Base):
+    __tablename__ = "review_batches"
+    __table_args__ = (UniqueConstraint("owner_id", "idempotency_key"),)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(128))
+    request_sha256: Mapped[str] = mapped_column(String(64))
+    comparison: Mapped[bool] = mapped_column()
+    manifest: Mapped[list] = mapped_column(JSON)
+
+
+class ReviewBatchAttempt(Identity, Base):
+    __tablename__ = "review_batch_attempts"
+    __table_args__ = (UniqueConstraint("batch_id", "position", "number"),)
+    batch_id: Mapped[str] = mapped_column(ForeignKey("review_batches.id"), index=True)
+    position: Mapped[int] = mapped_column(Integer)
+    number: Mapped[int] = mapped_column(Integer)
+    retry_key: Mapped[str | None] = mapped_column(String(128))
+    run_id: Mapped[str | None] = mapped_column(ForeignKey("question_runs.id"), unique=True)
+    status: Mapped[str] = mapped_column(String(24), index=True)
+    error: Mapped[str | None] = mapped_column(Text)
+
+
+class ReviewAssistCall(Identity, Base):
+    __tablename__ = "review_assist_calls"
+    feedback_id: Mapped[str] = mapped_column(ForeignKey("review_records.id"), index=True)
+    run_id: Mapped[str | None] = mapped_column(ForeignKey("question_runs.id"), index=True)
+    role: Mapped[str] = mapped_column(String(40))
+    model: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(24))
+    usage: Mapped[dict] = mapped_column(JSON)
 
 
 class AnswerApprovalRecord(Identity, Base):

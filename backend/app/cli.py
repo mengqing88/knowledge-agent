@@ -144,25 +144,36 @@ def main():
     transfer = sub.add_parser("migrate-vectors", help="Copy and verify legacy PostgreSQL vectors in Milvus")
     transfer.add_argument("--index-id", action="append")
     transfer.add_argument("--batch-size", type=int, default=128)
+    cleanup = sub.add_parser("cleanup-vectors", help="Preview or clean unpublished Milvus collections")
+    cleanup.add_argument("--apply", action="store_true", help="Delete eligible collections in the configured Milvus database")
+    cleanup.add_argument("--limit", type=int, default=20)
     args = parser.parse_args()
     if args.command == "doctor":
         return doctor(args.output)
     if args.command == "preflight":
         return preflight(args.output)
-    if args.command == "migrate-vectors":
+    if args.command in ("migrate-vectors", "cleanup-vectors"):
+        from app.knowledge.vector_cleanup import cleanup_vector_collections
         from app.knowledge.vector_migration import migrate_vectors
 
         with Session() as db:
             if db.bind.dialect.name != "postgresql":
-                parser.error("migrate-vectors 只操作 PostgreSQL；SQLite 演示数据请保留原状")
+                parser.error(f"{args.command} 只操作 PostgreSQL；SQLite 演示数据请保留原状")
+        cleaning = args.command == "cleanup-vectors"
+        if cleaning and not 1 <= args.limit <= 100:
+            parser.error("--limit 必须在 1–100 之间")
         store = None
         try:
             settings = get_settings()
-            store = MilvusVectorStore(settings)
-            result = migrate_vectors(Session, settings, store, index_ids=args.index_id,
-                                     batch_size=args.batch_size)
+            if not cleaning or args.apply:
+                store = MilvusVectorStore(settings)
+            if cleaning:
+                result = cleanup_vector_collections(Session, settings, store, limit=args.limit)
+            else:
+                result = migrate_vectors(Session, settings, store, index_ids=args.index_id,
+                                         batch_size=args.batch_size)
             print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0
+            return 1 if result.get("failed") else 0
         except (DomainError, ProviderError) as exc:
             print(json.dumps({"status": "failed", "error": str(exc)}, ensure_ascii=False))
             return 1

@@ -15,11 +15,11 @@ function formatTime(value: string) {return new Date(value).toLocaleString('zh-CN
       <div><span class="eyebrow">Answer Review</span><h1 id="review-queue-title">待审核答案</h1></div>
       <button class="icon-button" title="关闭审核队列" @click="emit('close')"><X :size="17" /></button>
     </header>
-    <p class="review-intro">这里只列出等待人工审核的答案。通过后答案才会发布给知识库成员；拒绝时写明理由，发起人可按意见重跑。</p>
+    <p class="review-intro">审核通过后，日常答案向知识库成员发布，复测答案由发起人查看。</p>
     <div v-if="!queue.length" class="empty-state"><ClipboardCheck :size="18" />当前没有待审核答案</div>
     <div v-else class="review-queue">
       <button v-for="item in queue" :key="item.id" class="review-row" @click="emit('select', item)">
-        <span class="review-row-main"><strong>{{ item.question }}</strong><small>{{ formatTime(item.created_at) }} · {{ item.mode }}</small></span>
+        <span class="review-row-main"><strong>{{ item.question }}</strong><small>{{ formatTime(item.created_at) }} · {{ item.mode }}<template v-if="item.is_retest"> · 个人复测</template></small></span>
         <span class="queue-open">查看答案 <ChevronDown :size="14" /></span>
       </button>
     </div>

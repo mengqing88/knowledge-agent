@@ -22,11 +22,17 @@ export function runProgress(run: Run, events: RunEvent[]) {
   ]
   const attempt = Math.max(run.attempt, ...events.map(event => event.attempt))
   let stage = '', round = 0, revisions = 0, waitingForQuota = false
+  let deferred = false
   let queriesDone: number | undefined, queriesTotal: number | undefined
   let candidates: number | undefined, evidence: number | undefined
   for (const event of events) {
     if (event.attempt !== attempt) continue
     const p = event.payload
+    if (event.kind === 'stage_deferred' || event.kind === 'stage_resumed') {
+      deferred = event.kind === 'stage_deferred'
+      if (typeof p.node === 'string') stage = p.node
+      if (typeof p.evidence_count === 'number') evidence = p.evidence_count
+    }
     if (event.kind === 'node_started' && typeof p.node === 'string' && p.node !== 'route') {
       stage = p.node
       waitingForQuota = false
@@ -55,7 +61,7 @@ export function runProgress(run: Run, events: RunEvent[]) {
     if (!stage && ['planner', 'retriever', 'analyst', 'verifier'].includes(event.kind)) stage = event.kind
   }
   const index = steps.findIndex(step => step.id === stage)
-  const title = run.status === 'running' && waitingForQuota
+  const title = deferred ? '进度已保存，等待模型服务恢复' : run.status === 'running' && waitingForQuota
     ? '等待模型配额释放，将自动继续'
     : stage ? `正在${steps[index]?.label || '处理'}` : (run.status === 'queued' ? '排队等待执行' : '准备处理')
   return {steps, index, title, attempt, round, revisions, queriesDone, queriesTotal, candidates, evidence}

@@ -63,6 +63,8 @@ def evidence_data(db, span: EvidenceSpan, owner_id: str) -> dict:
     is_owner = run.owner_id == owner_id
     owner_execution = is_owner and run.status in {"queued", "running"}
     reviewer_pending = run.status == "review_pending" and role in {"admin", "editor"}
+    if run.review_case_id and not (is_owner or reviewer_pending):
+        raise DomainError("复测原文不可访问", 404)
     if run.status != "completed" and not (owner_execution or reviewer_pending):
         raise DomainError("答案尚未通过审核", 404)
     if span.invocation_id:

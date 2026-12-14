@@ -28,12 +28,18 @@ def percentile(values, fraction):
     return ordered[rank - 1]
 
 
-def corpus_run_ids(corpus_id):
-    return select(QuestionRun.id).join(Snapshot).where(Snapshot.corpus_id == corpus_id)
+def corpus_run_ids(corpus_id, purpose="business", owner_id=None):
+    query = select(QuestionRun.id).join(Snapshot).where(Snapshot.corpus_id == corpus_id)
+    if purpose == "retest":
+        return query.where(QuestionRun.review_case_id.is_not(None), QuestionRun.owner_id == owner_id)
+    query = query.where(QuestionRun.review_case_id.is_(None))
+    if purpose == "revision":
+        return query.where(QuestionRun.config["impact_origin"]["kind"].as_string().in_(("revision", "boundary")))
+    return query
 
 
-def run_metrics(db, corpus_id, cutoff):
-    scope = corpus_run_ids(corpus_id)
+def run_metrics(db, corpus_id, cutoff, purpose="business", owner_id=None):
+    scope = corpus_run_ids(corpus_id, purpose, owner_id)
     rows = db.execute(select(QuestionRun.status, func.count()).where(
         QuestionRun.id.in_(scope), QuestionRun.created_at >= cutoff).group_by(QuestionRun.status))
     by_status = {status: count for status, count in rows}
@@ -58,11 +64,11 @@ def run_metrics(db, corpus_id, cutoff):
     }
 
 
-def model_metrics(db, corpus_id, cutoff):
+def model_metrics(db, corpus_id, cutoff, purpose="business", owner_id=None):
     # Model calls belong to a run, which belongs to a snapshot, which belongs to
     # one corpus. Scope by that chain so another corpus's calls never leak in.
     rows = db.execute(select(ModelCall.status, func.count()).where(
-        ModelCall.run_id.in_(corpus_run_ids(corpus_id)), ModelCall.created_at >= cutoff,
+        ModelCall.run_id.in_(corpus_run_ids(corpus_id, purpose, owner_id)), ModelCall.created_at >= cutoff,
     ).group_by(ModelCall.status))
     by_status = {status: count for status, count in rows}
     total = sum(by_status.values())
@@ -72,19 +78,19 @@ def model_metrics(db, corpus_id, cutoff):
             "source": "model_calls.status"}
 
 
-def degradation_metrics(db, corpus_id, cutoff):
+def degradation_metrics(db, corpus_id, cutoff, purpose="business", owner_id=None):
     code = RunEvent.payload["code"].as_string().label("event_code")
     rows = db.execute(select(code, func.count()).where(
-        RunEvent.kind.in_(DEGRADATIONS), RunEvent.run_id.in_(corpus_run_ids(corpus_id)),
+        RunEvent.kind.in_(DEGRADATIONS), RunEvent.run_id.in_(corpus_run_ids(corpus_id, purpose, owner_id)),
         RunEvent.created_at >= cutoff).group_by("event_code"))
     by_code = {(code or "unknown"): count for code, count in rows}
     return {"total": sum(by_code.values()), "by_code": by_code,
             "source": "run_events(retrieval_degraded, local_rerank_degraded)"}
 
 
-def queue_metrics(db, corpus_id):
+def queue_metrics(db, corpus_id, purpose="business", owner_id=None):
     # Queue depth is per corpus: another corpus's backlog must not show here.
-    scope = corpus_run_ids(corpus_id)
+    scope = corpus_run_ids(corpus_id, purpose, owner_id)
     queued = db.scalar(select(func.count()).select_from(QuestionRun).where(
         QuestionRun.id.in_(scope), QuestionRun.status == "queued")) or 0
     running = db.scalar(select(func.count()).select_from(QuestionRun).where(
@@ -118,14 +124,22 @@ def ingestion_metrics(db, corpus_id, cutoff):
             "source": "ingestion_timings"}
 
 
-def service_metrics(db, corpus_id, cutoff):
+def service_metrics(db, corpus_id, cutoff, purpose="business", owner_id=None):
+    scope = corpus_run_ids(corpus_id, purpose, owner_id)
+    anomalies = db.scalars(select(QuestionRun).where(QuestionRun.id.in_(scope), QuestionRun.created_at >= cutoff,
+                           QuestionRun.status.in_(("failed", "cancelled", "rejected")))
+                           .order_by(QuestionRun.created_at.desc(), QuestionRun.id).limit(50))
     return {
+        "purpose": purpose,
+        "anomalies": [{"id": item.id, "status": item.status, "attempt": item.attempt,
+                       "question": item.question if item.owner_id == owner_id else None}
+                      for item in anomalies],
         "corpus_id": corpus_id,
         "cutoff": cutoff.isoformat(),
-        "runs": run_metrics(db, corpus_id, cutoff),
-        "models": model_metrics(db, corpus_id, cutoff),
-        "degradations": degradation_metrics(db, corpus_id, cutoff),
-        "queue": queue_metrics(db, corpus_id),
+        "runs": run_metrics(db, corpus_id, cutoff, purpose, owner_id),
+        "models": model_metrics(db, corpus_id, cutoff, purpose, owner_id),
+        "degradations": degradation_metrics(db, corpus_id, cutoff, purpose, owner_id),
+        "queue": queue_metrics(db, corpus_id, purpose, owner_id),
         # A failed attempt has no phase timings; the row still counts so the panel
         # can show "attempted but failed" instead of hiding it.
         "ingestion": ingestion_metrics(db, corpus_id, cutoff),

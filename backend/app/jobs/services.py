@@ -16,9 +16,11 @@ from app.core.models import (
     Corpus,
     EvidenceSpan,
     IndexRevision,
+    ModelCall,
     Paper,
     PaperVersion,
     ParseRevision,
+    PolicyDraft,
     QuestionRun,
     RunEvent,
     Snapshot,
@@ -33,6 +35,49 @@ from app.knowledge.retrieval_capacity import context_retrieval_enabled, validate
 TERMINAL = {"completed", "failed", "cancelled", "review_pending", "rejected"}
 PROCESSING_END_EVENTS = ("completed", "failed", "cancelled", "review_pending")
 RAW_HISTORY_QUESTION_LIMIT = 4
+
+TASK_STATUS_TRANSITIONS = {
+    "question_run": {
+        "queued": {"running", "cancelled"},
+        "running": {"queued", "completed", "failed", "cancelled", "review_pending"},
+        "review_pending": {"completed", "rejected"},
+        "failed": set(),
+        "cancelled": set(),
+        "completed": set(),
+        "rejected": set(),
+    },
+    "paper_version": {
+        "uploaded": {"parsing", "cancelled"},
+        "parsing": {"indexing", "ready", "failed", "cancelled"},
+        "indexing": {"ready", "failed", "cancelled"},
+        "ready": {"uploaded"},
+        "failed": {"uploaded"},
+        "cancelled": set(),
+    },
+}
+
+
+def task_kind(task) -> str:
+    """Return the state machine used by a durable task row."""
+    if isinstance(task, QuestionRun):
+        return "question_run"
+    if isinstance(task, PaperVersion):
+        return "paper_version"
+    raise TypeError(f"不支持的任务类型：{type(task).__name__}")
+
+
+def transition_task(task, target: str, *, expected_attempt: int | None = None) -> bool:
+    """Apply one legal durable-task transition and reject stale workers."""
+    if expected_attempt is not None and task.attempt != expected_attempt:
+        raise InterruptedRun()
+    current = task.status
+    if current == target:
+        return False
+    allowed = TASK_STATUS_TRANSITIONS[task_kind(task)].get(current, set())
+    if target not in allowed:
+        raise DomainError(f"任务状态不能从 {current} 转为 {target}", 409, "invalid_task_transition")
+    task.status = target
+    return True
 
 
 def owned(db, model, object_id: str, owner_id: str):
@@ -59,6 +104,11 @@ def owned_version(db, version_id: str, owner_id: str):
     if not paper:
         raise DomainError("文档版本不存在或不可访问", 404)
     require_role(db, paper.corpus_id, owner_id)
+    if not version.is_active:
+        from app.knowledge.publications import installed
+        if installed(db) and db.scalar(select(PolicyDraft.id).where(
+                PolicyDraft.version_id == version.id, PolicyDraft.status != "published")):
+            require_role(db, paper.corpus_id, owner_id, "editor")
     return version, paper
 
 
@@ -72,7 +122,7 @@ def version_data(version, paper):
             "file_url": f"/api/paper-versions/{version.id}/file"}
 
 
-def create_snapshot(db, corpus_id, version_ids, owner_id, settings=None, mode="full_agent", *, key=None):
+def create_snapshot(db, corpus_id, version_ids, owner_id, settings=None, mode="full_agent", *, key=None, commit=True):
     owned(db, Corpus, corpus_id, owner_id)
     version_ids = list(dict.fromkeys(version_ids))
     request_sha256 = digest([corpus_id, mode, sorted(version_ids)]) if key is not None else None
@@ -118,8 +168,12 @@ def create_snapshot(db, corpus_id, version_ids, owner_id, settings=None, mode="f
                         idempotency_key=key, request_sha256=request_sha256)
     db.add(snapshot)
     try:
-        db.commit()
+        db.flush()
+        if commit:
+            db.commit()
     except IntegrityError:
+        if not commit:
+            raise
         db.rollback()
         if key is not None:
             owned(db, Corpus, corpus_id, owner_id)
@@ -140,15 +194,18 @@ def emit(db, run_id: str, attempt: int, kind: str, payload: dict):
     return event
 
 
-def create_run(db, request, key: str, owner_id: str, settings, replay_of=None):
+def create_run(db, request, key: str, owner_id: str, settings, replay_of=None, *, review_case_id=None,
+               commit=True, impact_origin=None):
     snapshot = owned(db, Snapshot, request.snapshot_id, owner_id)
-    check_snapshot_access(db, snapshot, owner_id, current=True)
     lock_workload(db)
+    check_snapshot_access(db, snapshot, owner_id, current=True)
     existing = db.scalar(select(QuestionRun).where(
         QuestionRun.owner_id == owner_id, QuestionRun.idempotency_key == key))
     def validate_existing(existing):
         same = (existing.snapshot_id == request.snapshot_id and existing.question == request.question and
                 existing.parent_run_id == request.parent_run_id and existing.mode == request.mode and
+                existing.review_case_id == review_case_id and
+                existing.config.get("impact_origin") == impact_origin and
                 existing.config.get("replay_of") == replay_of)
         if not same:
             raise DomainError("幂等键已用于其他请求", 409)
@@ -159,7 +216,7 @@ def create_run(db, request, key: str, owner_id: str, settings, replay_of=None):
     if context_retrieval_enabled(settings, request.mode):
         labels = {item["index_revision_id"]: item["title"] for item in snapshot.manifest}
         validate_snapshot_capacity(db, [item["index_revision_id"] for item in snapshot.manifest], settings, labels)
-    admit_job(db, settings, owner_id)
+    admit_job(db, settings, owner_id, background=bool(review_case_id))
     if request.parent_run_id:
         parent = owned(db, QuestionRun, request.parent_run_id, owner_id)
         if parent.snapshot_id != snapshot.id:
@@ -198,21 +255,34 @@ def create_run(db, request, key: str, owner_id: str, settings, replay_of=None):
         conversation_summary, questions_to_compress = "", []
     personal = personal_model_for_run(db, snapshot, owner_id)
     run_settings = settings.with_personal_chat(personal_chat_route(personal)) if personal else settings
+    memory_context = []
+    if review_case_id or impact_origin:
+        run_settings = run_settings.model_copy(update={"workflow_mcp_enabled": False, "project_logs_mcp_enabled": False})
+    else:
+        memory_context = freeze_memory_context(db, owner_id, snapshot.corpus_id, request.question,
+                                               digest(snapshot.manifest))
+    if impact_origin:
+        run_settings = run_settings.model_copy(update={"answer_review_required": True})
     run = QuestionRun(id=uid(), owner_id=owner_id, snapshot_id=snapshot.id,
                       question=request.question, parent_run_id=request.parent_run_id, mode=request.mode,
-                      idempotency_key=key, status="queued",
+                      idempotency_key=key, status="queued", review_case_id=review_case_id,
                       config=freeze_execution(run_settings, snapshot, request.question, context,
-                          freeze_memory_context(db, owner_id, snapshot.corpus_id, request.question,
-                                                digest(snapshot.manifest)), replay_of=replay_of,
+                          memory_context, replay_of=replay_of,
                           conversation_summary=conversation_summary,
                           questions_to_compress=questions_to_compress,
                           personal_model_revision=personal.revision if personal else None))
+    if impact_origin:
+        run.config["impact_origin"] = impact_origin
+        run.config["manifest_sha256"] = digest({k: v for k, v in run.config.items() if k != "manifest_sha256"})
     try:
         db.add(run)
         db.flush()
         emit(db, run.id, 0, "queued", {"message": "问题已进入持久任务队列"})
-        db.commit()
+        if commit:
+            db.commit()
     except IntegrityError:
+        if not commit:
+            raise
         db.rollback()
         # Only a committed winner with this key can resolve an idempotency race.
         existing = db.scalar(select(QuestionRun).where(
@@ -237,7 +307,36 @@ def check_attempt(db, run_id: str, attempt: int, lock=False):
     return run
 
 
+RESUMABLE_NODES = frozenset({"evidence_gate", "analyst", "verifier"})
+
+
+def stage_input(run, node, state):
+    """Store only the input to a read-only stage. Never restore a publication decision."""
+    marker = {"node": node, "manifest": run.config.get("manifest_sha256"), "owner": run.owner_id}
+    return {**state, "_checkpoint": {"node": node, "digest": digest([marker, state])}}
+
+
+def resume_input(run):
+    state = dict(run.state or {})
+    marker = state.pop("_checkpoint", {})
+    if not isinstance(marker, dict) or not isinstance(marker.get("node"), str):
+        return None
+    node = marker.get("node")
+    if (node not in RESUMABLE_NODES or state.get("run_id") != run.id
+            or state.get("snapshot_id") != run.snapshot_id or state.get("question") != run.question
+            or state.get("mode") != run.mode or not state.get("plan")
+            or node == "verifier" and not state.get("draft")
+            or marker != stage_input(run, node, state)["_checkpoint"]):
+        return None
+    return node, state
+
+
 def claim_job(session_factory, settings):
+    from app.jobs.review_batches import dispatch_review_batch
+    from app.knowledge.policy_cache import drain
+
+    drain(session_factory, settings)
+    dispatch_review_batch(session_factory, settings)
     with session_factory.begin() as db:
         lock_workload(db)
         # Expired attempts are bounded too; heartbeat must not turn crashes into infinite billing.
@@ -245,20 +344,25 @@ def claim_job(session_factory, settings):
             for exhausted in db.scalars(select(model).where(
                     model.status.in_(statuses), model.lease_until < now(),
                     model.attempt >= settings.max_job_attempts).with_for_update()):
-                exhausted.status, exhausted.error, exhausted.lease_until = (
-                    "failed", "租约恢复次数已达上限，请检查后台进程后重新发起", None)
+                transition_task(exhausted, "failed")
+                exhausted.error, exhausted.lease_until = "租约恢复次数已达上限，请检查后台进程后重新发起", None
                 if model is QuestionRun:
                     emit(db, exhausted.id, exhausted.attempt, "failed", {
                         "message": exhausted.error, "code": "recovery_limit"})
         db.flush()
         if running_jobs(db) >= settings.max_running_jobs:
             return None
+        # Aged retests compete by original enqueue time. Recoveries still go first.
+        cutoff = now() - timedelta(seconds=settings.review_priority_seconds)
+        deferred = (QuestionRun.review_case_id.is_not(None) & (QuestionRun.created_at > cutoff))
         run = db.scalar(select(QuestionRun).where(
             QuestionRun.cancel_requested.is_(False),
-            ((QuestionRun.status == "queued") | ((QuestionRun.status == "running") &
+            (((QuestionRun.status == "queued") & (QuestionRun.lease_until.is_(None) |
+              (QuestionRun.lease_until <= now()))) | ((QuestionRun.status == "running") &
               (QuestionRun.lease_until < now()))),
         ).order_by(case((QuestionRun.status == "running", 0), else_=1),
-                   QuestionRun.created_at).with_for_update(skip_locked=True).limit(1)
+                   case((deferred, 1), else_=0), QuestionRun.created_at, QuestionRun.id)
+            .with_for_update(skip_locked=True).limit(1)
             .execution_options(populate_existing=True))
         version = db.scalar(select(PaperVersion).where(
             (PaperVersion.status == "uploaded") | (PaperVersion.status.in_(["parsing", "indexing"]) &
@@ -271,17 +375,22 @@ def claim_job(session_factory, settings):
         def priority(item):
             recovering = (item.status == "running" if isinstance(item, QuestionRun) else
                           item.status in {"parsing", "indexing"})
-            return 0 if recovering else 1, item.created_at
+            fresh_review = (isinstance(item, QuestionRun) and item.review_case_id and
+                            item.created_at.replace(tzinfo=timezone.utc) > cutoff)
+            return 0 if recovering else 2 if fresh_review else 1, item.created_at
 
         job = min((item for item in (run, version) if item is not None), key=priority, default=None)
         if isinstance(job, QuestionRun):
             run = job
-            run.status = "running"
+            resume = resume_input(run) if run.attempt else None
+            transition_task(run, "running", expected_attempt=run.attempt)
             run.attempt += 1
             run.lease_until = now() + timedelta(seconds=settings.worker_lease_seconds)
-            run.state = {}
+            if not resume:
+                run.state = {}
             emit(db, run.id, run.attempt, "started", {
-                "message": "开始处理" if run.attempt == 1 else "租约过期，新 attempt 从头执行；保留旧记录",
+                "message": "开始处理" if run.attempt == 1 else
+                           "从已保存的阶段继续执行" if resume else "没有可用的恢复点，从头执行",
                 "attempt": run.attempt,
             })
             return "run", run.id, run.attempt
@@ -289,7 +398,7 @@ def claim_job(session_factory, settings):
             version = job
             if version.status in {"parsing", "indexing"}:
                 version.queued_at = version.lease_until
-            version.status = "parsing"
+            transition_task(version, "parsing", expected_attempt=version.attempt)
             version.attempt += 1
             version.lease_until = now() + timedelta(seconds=settings.worker_lease_seconds)
             return "ingest", version.id, version.attempt
@@ -325,12 +434,14 @@ def answer_data(db, answer: AnswerRevision, owner_id: str):
     return {"id": answer.id, "run_id": answer.run_id, "revision": answer.revision,
             "evidence_status": answer.evidence_status, "claims": claims, "evidence": list(evidence.values()),
             "gaps": answer.gaps, "issues": answer.issues, "stop_reason": answer.stop_reason,
-            "clarification": answer.clarification, "usage": answer.usage}
+            "clarification": answer.clarification, "usage": answer.usage,
+            "reference_evidence": answer.reference_evidence or [],
+            "memory_suggestions": answer.memory_suggestions or []}
 
 
 def published_answer_data(db, answer: AnswerRevision, viewer_id: str):
     run = db.get(QuestionRun, answer.run_id)
-    if not run or run.status != "completed":
+    if not run or run.status != "completed" or (run.review_case_id and run.owner_id != viewer_id):
         raise DomainError("答案尚未通过人工审核", 404, "answer_not_published")
     data = answer_data(db, answer, viewer_id)
     if run.config.get("answer_review_required"):
@@ -374,6 +485,42 @@ def run_statuses(db, runs):
     return statuses
 
 
+def retry_metrics(db, run_id):
+    """Return counters only. Keep requests, prompts and quota identifiers out of the UI."""
+    events = db.execute(select(RunEvent.kind, RunEvent.payload, RunEvent.created_at).where(
+        RunEvent.run_id == run_id,
+        RunEvent.kind.in_(("provider_http", "started", "stage_deferred", "stage_resumed"))
+    ).order_by(RunEvent.seq))
+    throttled = resumed = deferred = feedback_errors = 0
+    waited, queued_at, minimum_cap = 0., None, None
+    for kind, payload, timestamp in events:
+        if kind == "stage_deferred":
+            queued_at = timestamp
+            deferred += 1
+        elif kind == "started" and queued_at:
+            waited += max(0., (timestamp - queued_at).total_seconds())
+            queued_at = None
+        elif kind == "stage_resumed":
+            resumed += 1
+        elif kind == "provider_http":
+            throttled += payload.get("http_status") == 429
+            feedback_errors += payload.get("phase") == "quota_feedback_failed"
+            if payload.get("phase") == "started":
+                waited += payload.get("waited_seconds", 0.)
+            if cap := payload.get("inflight_limit"):
+                minimum_cap = min(minimum_cap or cap, cap)
+    retries = db.execute(select(ModelCall.status, ModelCall.usage_known, ModelCall.input_tokens,
+                                ModelCall.output_tokens).where(ModelCall.run_id == run_id,
+        ModelCall.request["retry_of_call_id"].as_string().is_not(None))).all()
+    successes = sum(call.status == "completed" for call in retries)
+    return {"http_429": throttled, "retries": len(retries), "successful_retries": successes,
+            "retry_success_rate": round(successes / len(retries), 4) if retries else None,
+            "waited_seconds": round(waited, 3), "stage_resumes": resumed, "stage_deferrals": deferred,
+            "minimum_inflight_limit": minimum_cap, "feedback_errors": feedback_errors,
+            "known_retry_tokens": sum(c.input_tokens + c.output_tokens for c in retries if c.usage_known),
+            "unknown_retry_usage": sum(not c.usage_known for c in retries)}
+
+
 def run_data(db, run, viewer_id: str | None = None):
     answer = db.scalar(select(AnswerRevision).where(AnswerRevision.run_id == run.id).order_by(
         AnswerRevision.revision.desc()).limit(1))
@@ -401,8 +548,12 @@ def run_data(db, run, viewer_id: str | None = None):
                     ).order_by(RunEvent.seq).limit(5))]
     return {**run_statuses(db, [run])[0], "request_id": run.id, "question": run.question, "snapshot_id": run.snapshot_id,
             "is_owner": viewer_id == run.owner_id,
+            "retry_metrics": retry_metrics(db, run.id) if viewer_id == run.owner_id and run.status in TERMINAL else None,
+            "is_retest": run.review_case_id is not None,
             "corpus_id": snapshot.corpus_id, "parent_run_id": run.parent_run_id,
             "mode": run.mode, "attempt": run.attempt,
+            "evidence_status": answer.evidence_status if answer else None,
+            "evidence_stop_reason": answer.stop_reason if answer else run.state.get("stop_reason"),
             "config": run.config, "state": run.state if visible_state else {},
             "created_at": run.created_at.isoformat(),
             "answer": answer_payload,

@@ -40,7 +40,7 @@ class Resolution(StrictBody):
 
 
 class MemoryCreate(StrictBody):
-    kind: Literal["preference", "success", "failure"]
+    kind: Literal["preference", "success", "failure", "term"]
     key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
     content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
     source_run_id: Name | None = None
@@ -49,6 +49,10 @@ class MemoryCreate(StrictBody):
 
 class MemoryVersion(StrictBody):
     version: StrictInt = Field(ge=1)
+
+
+class MemorySuggestionConfirm(StrictBody):
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=2000)]
 
 
 class MemoryEdit(MemoryVersion):

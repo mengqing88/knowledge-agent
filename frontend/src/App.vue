@@ -43,7 +43,7 @@ const papers = ref<PaperVersion[]>([]), selectedIds = ref<string[]>([]), history
 const snapshot = ref<Snapshot | null>(null), run = ref<Run | null>(null), events = ref<RunEvent[]>([])
 const question = ref(''), followup = ref(''), evidence = ref<Evidence | null>(null), trace = ref<Trace | null>(null)
 const mode = ref('full_agent'), search = ref(''), folderFilter = ref(''), showVersions = ref(false)
-const modal = ref<'corpus' | 'rename-corpus' | 'upload' | 'edit' | 'members' | 'delete' | 'evaluation' | 'answer-impacts' | 'service-metrics' | 'code-repair' | 'retention' | 'personal-model' | null>(null)
+const modal = ref<'corpus' | 'rename-corpus' | 'upload' | 'edit' | 'members' | 'delete' | 'evaluation' | 'answer-impacts' | 'evolution' | 'service-metrics' | 'code-repair' | 'retention' | 'personal-model' | 'review-batches' | null>(null)
 const corpusName = ref(''), documentTitle = ref(''), documentFolder = ref(''), documentTags = ref('')
 const targetDocument = ref<PaperVersion | null>(null), uploadFile = ref<File | null>(null)
 const members = ref<Member[]>([]), memberName = ref(''), memberPassword = ref(''), memberRole = ref<Role>('reader')
@@ -655,6 +655,13 @@ async function decideCurrentAnswer(decision: 'accept' | 'reject') {
 }
 async function loadTrace(event: Event) {if ((event.target as HTMLDetailsElement).open && run.value) {const id = run.value.id; try {const result = await api.trace(id); if (run.value?.id === id) trace.value = result} catch (e) {showError(e)}}}
 async function sendFeedback() {await action(async () => {if (!run.value?.answer) return; const result = await api.feedback(run.value.answer.id, feedback.value, feedbackCategory.value, feedbackKey.value); feedback.value = ''; feedbackKey.value = crypto.randomUUID(); notice.value = result.clarification || result.message; savedFeedback.value = await api.reviews(run.value.answer.id)})}
+async function confirmMemorySuggestion(index: number) {
+  await action(async () => {
+    if (!run.value?.answer) return
+    const result = await api.confirmMemorySuggestion(run.value.answer.id, index, '用户确认该量词或术语可作为后续检索提示。')
+    notice.value = `术语已保存为候选记忆（${result.id.slice(0, 8)}），请在记忆管理中确认后生效。`
+  })
+}
 async function loadFeedback(event: Event) {if (!(event.target as HTMLDetailsElement).open || !run.value?.answer) return; const id = run.value.answer.id; try {const rows = await api.reviews(id); if (run.value?.answer?.id === id) savedFeedback.value = rows} catch (e) {showError(e)}}
 watch([feedback, feedbackCategory], () => {feedbackKey.value = crypto.randomUUID()})
 watch(() => run.value?.answer?.id, () => {savedFeedback.value = []; feedback.value = ''; feedbackCategory.value = 'unclear'; answerReviewReason.value = ''})
@@ -709,7 +716,7 @@ onUnmounted(() => {disconnect(); context++; paperListLoader.cancel(); window.cle
     <header class="topbar">
       <div class="brand"><span class="brand-mark"><BookOpen :size="16" /></span><span>团队知识库</span><span class="brand-dot"></span><span class="brand-sub">有出处的团队答案</span></div>
       <nav class="view-switch" aria-label="工作台视图"><button v-for="item in viewOptions" :key="item.key" v-show="item.key !== 'review' || canReviewAnswers" type="button" :class="{active: workspaceView === item.key}" :aria-current="workspaceView === item.key ? 'page' : undefined" @click="goToView(item.key)">{{ item.label }}<small v-if="item.key === 'review' && answerReviewQueue.length">{{ answerReviewQueue.length }}</small></button></nav>
-      <div class="top-actions"><span class="connection">{{ health?.diagnostic_mode ? '本地演示' : '本机服务' }}</span><span class="user-chip">{{ user.username }}</span><button class="icon-button" title="个人模型" aria-label="个人模型" @click="modal = 'personal-model'"><Settings :size="16" /></button><button v-if="isAdmin && guideDismissed && needsSetupGuide(guideItems)" class="icon-button" title="依赖检查" @click="guideDismissed = false"><CircleAlert :size="16" /></button><button v-if="canReviewAnswers" class="icon-button" title="待审核答案" @click="goToView('review')"><ClipboardCheck :size="16" /></button><details v-if="canReviewAnswers" class="nav-menu"><summary title="扩展能力"><Wrench :size="13" />扩展</summary><div class="nav-menu-list"><button type="button" @click="modal = 'evaluation'; closeNav($event)">固定问题集评测</button><button v-if="canEdit" type="button" @click="modal = 'answer-impacts'; closeNav($event)">受变更影响的答案</button><button v-if="isAdmin" type="button" @click="modal = 'service-metrics'; closeNav($event)">服务指标</button><button v-if="isAdmin" type="button" @click="modal = 'retention'; closeNav($event)">清理旧记录</button><button v-if="codeRepairAvailable" type="button" @click="modal = 'code-repair'; closeNav($event)">隔离代码修复</button><p v-else class="nav-menu-note">代码修复属于扩展能力，需管理员在服务端配置仓库根目录后开放。</p></div></details><button class="icon-button" title="退出登录" @click="logout"><LogOut :size="16" /></button></div>
+      <div class="top-actions"><button type="button" class="text-button" @click="modal = 'review-batches'">复测</button><span class="connection">{{ health?.diagnostic_mode ? '本地演示' : '本机服务' }}</span><span class="user-chip">{{ user.username }}</span><button class="icon-button" title="个人模型" aria-label="个人模型" @click="modal = 'personal-model'"><Settings :size="16" /></button><button v-if="isAdmin && guideDismissed && needsSetupGuide(guideItems)" class="icon-button" title="依赖检查" @click="guideDismissed = false"><CircleAlert :size="16" /></button><button v-if="canReviewAnswers" class="icon-button" title="待审核答案" @click="goToView('review')"><ClipboardCheck :size="16" /></button><details v-if="canReviewAnswers" class="nav-menu"><summary title="扩展能力"><Wrench :size="13" />扩展</summary><div class="nav-menu-list"><button type="button" @click="modal = 'evaluation'; closeNav($event)">固定问题集评测</button><button v-if="canEdit" type="button" @click="modal = 'answer-impacts'; closeNav($event)">受变更影响的答案</button><button v-if="canEdit" type="button" @click="modal = 'evolution'; closeNav($event)">制度演进工作台</button><button v-if="isAdmin" type="button" @click="modal = 'service-metrics'; closeNav($event)">服务指标</button><button v-if="isAdmin" type="button" @click="modal = 'retention'; closeNav($event)">清理旧记录</button><button v-if="codeRepairAvailable" type="button" @click="modal = 'code-repair'; closeNav($event)">隔离代码修复</button><p v-else class="nav-menu-note">代码修复属于扩展能力，需管理员在服务端配置仓库根目录后开放。</p></div></details><button class="icon-button" title="退出登录" @click="logout"><LogOut :size="16" /></button></div>
     </header>
     <div v-if="health?.diagnostic_mode" class="demo-notice">当前使用 SQLite 本地演示，异步任务由 {{ health.execution === 'celery' ? 'Celery' : '数据库 worker' }} 执行。PostgreSQL / Milvus 的实际联调仍需启动 Docker。</div>
     <div v-if="error" class="global-message error-banner" role="alert"><CircleAlert :size="16" /><span>{{ error }}</span><button class="icon-button" title="关闭错误" @click="error = ''"><X :size="15" /></button></div>
@@ -750,7 +757,7 @@ onUnmounted(() => {disconnect(); context++; paperListLoader.cancel(); window.cle
         :batch-results="batchResults" :batch-busy="batchBusy"
         @cancel="cancelRun" @replay="replay" @decide="decideCurrentAnswer"
         @select-evidence="selectEvidence" @send-feedback="sendFeedback"
-        @load-feedback="loadFeedback" @load-trace="loadTrace"
+        @load-feedback="loadFeedback" @load-trace="loadTrace" @confirm-memory-suggestion="confirmMemorySuggestion"
         @start-question="startRun(question)" @start-followup="startRun(followup, run?.id)"
         @start-batch="startBatch(batchQuestions)" @retry-batch="retryBatchFailed"
         @open-batch-run="openRun($event).catch(showError)"
@@ -763,12 +770,12 @@ onUnmounted(() => {disconnect(); context++; paperListLoader.cancel(); window.cle
       v-model:documentTitle="documentTitle" v-model:documentFolder="documentFolder"
       v-model:documentTags="documentTags" v-model:memberName="memberName"
       v-model:memberPassword="memberPassword" v-model:memberRole="memberRole"
-      :corpus-id="selectedCorpusId" :target-document="targetDocument" :members="members"
+      :corpus-id="selectedCorpusId" :owner-id="user.id" :target-document="targetDocument" :members="members"
       :busy="busy" :error="error"
       @create-corpus="createCorpus" @rename-corpus="renameCorpus" @save-document="saveDocument"
       @pick-file="pickFile" @remove-document="removeDocument" @set-role="setRole"
       @remove-member="removeMember" @add-member="addMember"
-      @download-template="downloadTemplate" @select-answer-review="selectAnswerReview"
+      @evolution-changed="refreshPapers().catch(showError)" @download-template="downloadTemplate" @select-answer-review="selectAnswerReview"
       @session-expired="showError"
     />
   </div>

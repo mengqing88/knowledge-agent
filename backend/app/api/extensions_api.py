@@ -16,6 +16,7 @@ from app.core.errors import DomainError
 from app.core.extension_schemas import (
     MemoryCreate,
     MemoryEdit,
+    MemorySuggestionConfirm,
     MemoryVersion,
     OperationCreate,
     OperationDecision,
@@ -25,6 +26,7 @@ from app.core.extension_schemas import (
 )
 from app.core.extension_security import protect
 from app.core.models import (
+    AnswerRevision,
     ExternalOperation,
     ExternalOperationEvent,
     MCPInvocation,
@@ -201,6 +203,24 @@ def read_memory(memory_id: str, user: CurrentUser, db: DB):
 @router.post("/api/memories/{memory_id}/confirm")
 def confirm_memory(memory_id: str, body: MemoryVersion, user: CurrentUser, db: DB):
     return memory.memory_data(memory.confirm_memory(db, memory.get_owned(db, memory_id, user.id), user.id, body.version))
+
+
+@router.post("/api/answers/{answer_id}/memory-suggestions/{index}/confirm", status_code=201)
+def confirm_memory_suggestion(answer_id: str, index: int, body: MemorySuggestionConfirm,
+                               user: CurrentUser, db: DB, settings: Settings):
+    answer = db.get(AnswerRevision, answer_id)
+    run = db.get(QuestionRun, answer.run_id) if answer else None
+    if not answer or not run or run.owner_id != user.id or run.status != "completed":
+        raise DomainError("答案不存在或尚未完成，不能确认术语记忆", 409)
+    suggestions = answer.memory_suggestions or []
+    if index < 0 or index >= len(suggestions):
+        raise DomainError("术语记忆候选不存在", 404)
+    suggestion = suggestions[index]
+    content = f"{suggestion['content']}\n用户确认理由：{body.reason.strip()}"
+    draft = MemoryCreate(kind="term", key=suggestion["key"], content=content, source_run_id=run.id)
+    if protect(draft.model_dump(mode="json"), settings) != draft.model_dump(mode="json"):
+        raise DomainError("记忆不能保存已识别的凭据，请先移除")
+    return memory.memory_data(memory.create_candidate(db, user.id, draft))
 
 
 @router.patch("/api/memories/{memory_id}")

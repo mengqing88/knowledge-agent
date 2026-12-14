@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { BookOpen, Check, CircleAlert, ClipboardCheck, LoaderCircle, MessageSquare, Send, Square, X } from 'lucide-vue-next'
 import { MAX_SNAPSHOT_DOCUMENTS } from '../api/client'
 import { formatRunDuration, isActiveRun } from '../features/runs/runProgress'
 import type { ConnectionState } from '../features/runs/runStream'
 import type { BatchQuestionResult, Run, Snapshot, Trace } from '../types/index'
+import ReviewCasePanel from './ReviewCasePanel.vue'
+import ExecutionTimeline from './ExecutionTimeline.vue'
+import RetrievalPath from './RetrievalPath.vue'
 
 interface Progress {
   steps: Array<{id: string; label: string}>
@@ -49,6 +52,7 @@ const props = defineProps<{
 }>()
 // Any accepted batch still queued/running blocks another batch (queue limit).
 const batchActive = computed(() => props.batchResults.some(item => item.run && !item.unavailable && isActiveRun(item.run)))
+const reviewFeedbackId = ref<string | null>(null)
 
 const emit = defineEmits<{
   cancel: []
@@ -63,6 +67,7 @@ const emit = defineEmits<{
   startBatch: []
   retryBatch: []
   openBatchRun: [id: string]
+  confirmMemorySuggestion: [index: number]
 }>()
 
 function formatTime(value: string) {return new Date(value).toLocaleString('zh-CN', {month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'})}
@@ -75,6 +80,18 @@ function formatTime(value: string) {return new Date(value).toLocaleString('zh-CN
     <div v-else class="run-view">
       <div class="question-bubble"><span class="question-mark">Q</span><span>{{ run.question }}</span></div>
       <div class="run-status"><span :class="['run-status-dot', `run-${run.status}`]"></span><span role="status">{{ isRunning ? (cancellingId === run.id ? '正在请求取消' : progress?.title) : statusNames[run.status] }}</span><span class="run-time">{{ formatTime(run.created_at) }}</span><span v-if="run.elapsed_seconds != null" class="run-duration" title="从提交到处理结束，含排队">耗时 {{ formatRunDuration(run.elapsed_seconds) }}</span><button v-if="isRunning" class="cancel-button" :disabled="busy || cancellingId === run.id" @click="emit('cancel')"><LoaderCircle v-if="cancellingId === run.id" class="spin" :size="12" /><Square v-else :size="12" />{{ cancellingId === run.id ? '取消中' : '取消' }}</button></div>
+      <details v-if="run.retry_metrics && (run.retry_metrics.http_429 || run.retry_metrics.retries ||
+        run.retry_metrics.stage_deferrals || run.retry_metrics.stage_resumes || run.retry_metrics.feedback_errors ||
+        run.retry_metrics.waited_seconds >= 1)" class="trace-box">
+        <summary>模型调用 · 限流 {{ run.retry_metrics.http_429 }} 次 · 等待 {{ run.retry_metrics.waited_seconds }} 秒</summary>
+        <p v-if="run.retry_metrics.retries">HTTP 重试成功 {{ run.retry_metrics.successful_retries }}/{{ run.retry_metrics.retries }} 次
+          · 已知重试用量 {{ run.retry_metrics.known_retry_tokens }} Token
+          <span v-if="run.retry_metrics.unknown_retry_usage"> · 另有 {{ run.retry_metrics.unknown_retry_usage }} 次重试用量未知</span>
+        </p>
+        <p>延后执行 {{ run.retry_metrics.stage_deferrals }} 次 · 从已保存阶段恢复 {{ run.retry_metrics.stage_resumes }} 次</p>
+        <p v-if="run.retry_metrics.minimum_inflight_limit">本次观察到的最低并发上限为 {{ run.retry_metrics.minimum_inflight_limit }}</p>
+        <p v-if="run.retry_metrics.feedback_errors">有 {{ run.retry_metrics.feedback_errors }} 次调用未能同步配额状态。</p>
+      </details>
       <div v-if="isRunning && progress" class="run-progress" aria-label="问答处理进度" aria-busy="true">
         <ol class="progress-steps"><li v-for="(step, index) in progress.steps" :key="step.id" :class="{active: index === progress.index}" :aria-current="index === progress.index ? 'step' : undefined"><span class="progress-step-dot"></span>{{ step.label }}</li></ol>
         <div class="progress-detail"><span v-if="timing?.execution">首次排队 {{ timing.queue }} · 本次执行 {{ timing.execution }}</span><span v-else>排队等待 {{ timing?.queue }}</span><span v-if="progress.round">第 {{ progress.round }} 轮检索</span><span v-if="progress.revisions">第 {{ progress.revisions }} 次修订</span><span v-if="progress.queriesTotal !== undefined">已检索 {{ progress.queriesDone }}/{{ progress.queriesTotal }} 个查询</span><span v-if="progress.evidence !== undefined">{{ progress.evidence }} 条证据</span><span v-else-if="progress.candidates !== undefined">{{ progress.candidates }} 个候选片段</span></div>
@@ -84,16 +101,25 @@ function formatTime(value: string) {return new Date(value).toLocaleString('zh-CN
       <div v-if="degradationText || stoppedByBudget" class="degradation-note" role="status"><CircleAlert :size="15" /><div><strong>{{ stoppedByBudget ? '本轮提前停止' : '检索受限' }}</strong><p v-if="stoppedByBudget">因时间或预算上限停止，以下结论只覆盖已获得的材料，不代表没有其他依据。</p><p v-if="degradationText">{{ degradationText }}</p></div></div>
       <p v-if="run.status === 'cancelled'" class="progress-note cancelled-note">已停止后续处理。已发出的模型请求可能仍需等待返回，其结果不会发布。</p>
       <div v-if="run.status === 'review_pending' && !run.answer" class="answer-review-notice"><ClipboardCheck :size="16" /><span>答案已生成，等待知识库管理员或编辑者审核后发布。</span></div>
-      <div v-if="run.status === 'rejected'" class="answer-review-rejected"><div><strong>答案未通过审核</strong><p>{{ run.answer_review?.reason || '审核者未提供可见的理由。' }}</p></div><button class="text-button" :disabled="busy" @click="emit('replay')">按审核意见重新生成</button></div>
-      <div v-if="run.status === 'failed'" class="failure-block"><CircleAlert :size="18" /><div><strong>运行未完成</strong><p>{{ run.error }}</p><button class="text-button" :disabled="busy" @click="emit('replay')">重试本次问题</button></div></div>
-      <section v-if="run.status === 'review_pending' && run.answer && canReviewAnswers" class="answer-review-actions"><div class="answer-review-heading"><ClipboardCheck :size="16" /><div><strong>答案待审核</strong><span>通过后才会向知识库成员发布。</span></div></div><label>拒绝理由<textarea v-model="answerReviewReason" rows="2" maxlength="4000" placeholder="如需修改，请写明需要补充或纠正的内容。"></textarea></label><div class="answer-review-buttons"><button class="small-button" :disabled="busy" @click="emit('decide', 'accept')"><Check :size="15" />通过并发布</button><button class="outline-danger-button" :disabled="busy || answerReviewReason.trim().length < 3" @click="emit('decide', 'reject')"><X :size="15" />拒绝并退回</button></div></section>
+      <div v-if="run.status === 'rejected'" class="answer-review-rejected"><div><strong>答案未通过审核</strong><p>{{ run.answer_review?.reason || '审核者未提供可见的理由。' }}</p></div><button v-if="!run.is_retest" class="text-button" :disabled="busy" @click="emit('replay')">按审核意见重新生成</button></div>
+      <div v-if="run.status === 'failed'" class="failure-block"><CircleAlert :size="18" /><div><strong>运行未完成</strong><p>{{ run.error }}</p><button v-if="!run.is_retest" class="text-button" :disabled="busy" @click="emit('replay')">重试本次问题</button></div></div>
+      <section v-if="run.status === 'review_pending' && run.answer && canReviewAnswers" class="answer-review-actions"><div class="answer-review-heading"><ClipboardCheck :size="16" /><div><strong>答案待审核</strong><span>{{ run.is_retest ? '通过后由复测发起人查看。' : '通过后才会向知识库成员发布。' }}</span></div></div><label>拒绝理由<textarea v-model="answerReviewReason" rows="2" maxlength="4000" placeholder="如需修改，请写明需要补充或纠正的内容。"></textarea></label><div class="answer-review-buttons"><button class="small-button" :disabled="busy" @click="emit('decide', 'accept')"><Check :size="15" />通过并发布</button><button class="outline-danger-button" :disabled="busy || answerReviewReason.trim().length < 3" @click="emit('decide', 'reject')"><X :size="15" />拒绝并退回</button></div></section>
       <div v-if="run.answer" class="answer-block"><div class="answer-heading"><span class="eyebrow">Answer</span><span :class="['answer-status', `answer-${run.answer.evidence_status}`]">{{ answerNames[run.answer.evidence_status] }}</span></div><p v-if="run.answer.clarification" class="clarification">{{ run.answer.clarification }}</p>
         <article v-for="(claim, index) in run.answer.claims" :key="claim.id" class="claim"><div class="claim-number">{{ String(index + 1).padStart(2, '0') }}</div><div class="claim-body"><p>{{ claim.text }}</p><div v-if="claim.conditions.length" class="condition-list"><span v-for="condition in claim.conditions" :key="condition">{{ condition }}</span></div><div class="citation-row"><button v-for="link in claim.evidence" :key="link.evidence_id + link.relation" class="citation" :class="`relation-${link.relation}`" @click="emit('selectEvidence', link.evidence_id)"><BookOpen :size="13" />{{ link.relation === 'supports' ? '原文支持' : link.relation === 'qualifies' ? '适用条件' : link.relation === 'contradicts' ? '存在分歧' : '背景' }}</button></div></div></article>
-        <div v-if="run.answer.gaps.length" class="gaps"><div class="gaps-title"><CircleAlert :size="15" />材料缺口</div><p v-for="gap in run.answer.gaps" :key="gap">{{ gap }}</p></div><div class="usage-line">{{ run.answer.usage.model_calls || 0 }} 次模型调用 · {{ run.answer.usage.retrieval_rounds || 0 }} 轮检索</div>
+        <div v-if="run.answer.gaps.length" class="gaps"><div class="gaps-title"><CircleAlert :size="15" />材料缺口</div><p v-for="gap in run.answer.gaps" :key="gap">{{ gap }}</p></div><div v-if="run.answer.reference_evidence?.length" class="gaps"><div class="gaps-title"><BookOpen :size="15" />相近原文参考</div><article v-for="item in run.answer.reference_evidence" :key="item.evidence_id"><p>“{{ item.quote }}”</p><small>{{ item.reason }}{{ item.missing }}</small></article></div><div v-if="run.answer.memory_suggestions?.length" class="gaps"><div class="gaps-title"><CircleAlert :size="15" />待确认术语记忆</div><article v-for="(item, index) in run.answer.memory_suggestions" :key="item.key"><p>{{ item.content }}</p><small>原因：{{ item.reason }}。确认前不会用于后续问答。</small><button v-if="run.is_owner" type="button" class="text-button" @click="emit('confirmMemorySuggestion', index)">确认并保存术语</button></article></div><div class="usage-line">{{ run.answer.usage.model_calls || 0 }} 次模型调用 · {{ run.answer.usage.retrieval_rounds || 0 }} 轮检索</div>
         <form v-if="run.is_owner && run.status === 'completed'" class="feedback-form" @submit.prevent="emit('sendFeedback')"><select v-model="feedbackCategory" aria-label="反馈原因" :disabled="busy"><option v-for="(label, value) in feedbackNames" :key="value" :value="value">{{ label }}</option></select><label class="sr-only" for="feedback">反馈</label><input id="feedback" v-model="feedback" :disabled="busy" placeholder="请说明具体问题，不作为事实来源" minlength="2" maxlength="4000" /><button class="text-button" :disabled="busy || feedback.trim().length < 2">提交反馈</button></form>
-        <details v-if="run.is_owner && run.status === 'completed'" class="trace-box" @toggle="emit('loadFeedback', $event)"><summary>已保存的反馈</summary><p v-for="item in savedFeedback" :key="item.id">{{ feedbackNames[item.category] || item.category }} · {{ item.text }}<br v-if="item.clarification" />{{ item.clarification || '' }}</p></details>
+        <details v-if="run.is_owner && run.status === 'completed'" class="trace-box" @toggle="emit('loadFeedback', $event)">
+          <summary>已保存的反馈</summary>
+          <div v-for="item in savedFeedback" :key="item.id">
+            <p>{{ feedbackNames[item.category] || item.category }} · {{ item.text }}<br v-if="item.clarification" />{{ item.clarification || '' }}</p>
+            <button v-if="!run.parent_run_id && !run.is_retest && ['factual_error', 'missing_scenario'].includes(item.category)"
+              type="button" class="text-button" :aria-expanded="reviewFeedbackId === item.id"
+              @click="reviewFeedbackId = reviewFeedbackId === item.id ? null : item.id">{{ reviewFeedbackId === item.id ? '收起复测' : '加入复测 / 查看案例' }}</button>
+            <ReviewCasePanel v-if="reviewFeedbackId === item.id" :key="item.id" :feedback-id="item.id" />
+          </div>
+        </details>
       </div>
-      <details v-if="run.is_owner && run.status === 'completed'" class="trace-box" @toggle="emit('loadTrace', $event)"><summary>运行记录 · {{ run.request_id.slice(0, 12) }}</summary><div v-if="trace"><p>{{ trace.retrievals.length }} 次检索 · {{ trace.followup_count }} 次补检</p><div v-for="(node, i) in trace.nodes" :key="i" class="trace-node"><span>{{ node.node }}</span><span>{{ node.seconds }} 秒 {{ node.error || '' }}</span></div><details v-for="(item, i) in trace.retrievals" :key="i"><summary>第 {{ item.round }} 轮 · {{ item.query }}</summary><p v-for="c in item.rankings" :key="c.chunk_id">{{ c.title }} · {{ c.chunk_id.slice(0, 8) }}</p></details><p v-if="trace.error" class="form-error">{{ trace.error }}</p></div><p v-else>读取运行记录…</p></details>
+      <details v-if="run.is_owner && run.status === 'completed'" class="trace-box" @toggle="emit('loadTrace', $event)"><summary>运行记录 · {{ run.request_id.slice(0, 12) }}</summary><div v-if="trace"><p>{{ trace.retrievals.length }} 次检索 · {{ trace.followup_count }} 次补检 · {{ trace.decisions.length }} 条决策记录</p><RetrievalPath :decisions="trace.decisions" /><ExecutionTimeline :steps="trace.timeline" /><div v-for="(node, i) in trace.nodes" :key="i" class="trace-node"><span>{{ node.node }}</span><span>{{ node.seconds }} 秒 {{ node.error || '' }}</span></div><details v-for="(item, i) in trace.retrievals" :key="i"><summary>第 {{ item.round }} 轮 · {{ item.query }}</summary><p v-for="c in item.rankings" :key="c.chunk_id">{{ c.title }} · {{ c.chunk_id.slice(0, 8) }}</p></details><details v-for="decision in trace.decisions" :key="decision.seq"><summary>{{ decision.kind }} · 第 {{ decision.round || 0 }} 轮</summary><p v-if="decision.reason">{{ decision.reason }}</p><p v-if="decision.status">状态：{{ decision.status }} · 证据 {{ decision.evidence_ids?.length || 0 }} 条 · 补查 {{ decision.followup_count || 0 }} 条</p><p v-if="decision.selected_count !== undefined">候选 {{ decision.candidate_count || 0 }} 条，保留 {{ decision.selected_count }} 条，丢弃 {{ decision.dropped_count || 0 }} 条</p><p v-if="decision.evidence_status">最终状态：{{ decision.evidence_status }} · 停止原因：{{ decision.stop_reason }}</p></details><p v-if="trace.error" class="form-error">{{ trace.error }}</p></div><p v-else>读取运行记录…</p></details>
       <form v-if="run.is_owner && run.status === 'completed'" class="followup" @submit.prevent="emit('startFollowup')"><MessageSquare :size="16" /><input v-model="followup" aria-label="追问内容" placeholder="继续追问，沿用此答案的文档快照" /><button title="发送追问" :disabled="busy || !followup.trim()"><Send :size="16" /></button></form>
     </div>
     <form v-if="!multiMode" class="composer" @submit.prevent="emit('startQuestion')">

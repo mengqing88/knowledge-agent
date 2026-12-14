@@ -10,7 +10,8 @@ from sqlalchemy import select, text
 from app.core.access import require_role
 from app.core.config import get_settings
 from app.core.db import make_engine
-from app.core.models import ModelCall, QuestionRun, RunEvent, Snapshot, now
+from app.core.errors import DomainError
+from app.core.models import ModelCall, QuestionRun, RunEvent, Snapshot, User, now
 from app.core.security import redact
 
 mcp = FastMCP("Project runtime logs (read only)")
@@ -31,6 +32,9 @@ def query_run_logs(run_id: Annotated[str | None, Field(max_length=40)] = None,
                 db.execute(text("SET TRANSACTION READ ONLY"))
             else:
                 db.execute(text("PRAGMA query_only=ON"))
+            user = db.get(User, actor)
+            if not user or user.disabled:
+                raise DomainError("账号不可访问项目日志", 403)
             require_role(db, corpus, actor)
             query = select(QuestionRun).join(Snapshot).where(QuestionRun.owner_id == actor,
                 Snapshot.corpus_id == corpus, QuestionRun.created_at >= now() - timedelta(hours=hours))

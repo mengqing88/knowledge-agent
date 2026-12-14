@@ -16,6 +16,8 @@ from app.agents.prompts import (
     TOOL_ROUTER,
     VERIFIER,
 )
+from app.agents.structured_facts import PROMPT as FACT_PROMPT
+from app.agents.structured_facts import Facts
 from app.core.config import ROOT
 from app.core.models import ModelCall
 from app.core.schemas import Analysis, EvidenceGate, Plan, Reranking, ToolDecision, Verification
@@ -25,6 +27,8 @@ ROLES = {"Planner": (PLANNER, Plan), "Reranker": (RERANKER, Reranking),
          "Analyst": (ANALYST, Analysis), "Verifier": (VERIFIER, Verification),
          "EvidenceGate": (EVIDENCE_GATE, EvidenceGate), "ToolRouter": (TOOL_ROUTER, ToolDecision)}
 PUBLIC_SETTINGS = (
+    "structured_facts_enabled",
+    "adaptive_retrieval",
     "chat_json_schema_enabled",
     "model", "embedding_model", "chat_api_style", "role_output_token_limits", "embedding_dimensions", "embedding_revision",
     "chunk_strategy", "chunk_size_tokens", "chunk_overlap_tokens", "chunk_semantic_threshold",
@@ -32,6 +36,7 @@ PUBLIC_SETTINGS = (
     "max_model_calls", "max_run_seconds", "max_retrieval_rounds", "max_revision_rounds", "max_context_chars",
     "max_request_input_tokens", "max_run_tokens", "max_run_cost", "max_output_tokens", "max_embedding_batch_tokens",
     "model_timeout_seconds", "provider_max_retries", "provider_backoff_seconds", "provider_backoff_jitter",
+    "provider_full_jitter", "provider_backoff_cap_seconds",
     "circuit_failure_threshold", "circuit_cooldown_seconds",
     "chat_input_price_per_million", "chat_output_price_per_million",
     "embedding_price_per_million", "price_currency", "price_source", "answer_review_required", "evidence_gate_enabled",
@@ -78,7 +83,8 @@ def code_identity():
 
 def environment_identity():
     packages = {}
-    for name in ("fastapi", "sqlalchemy", "langgraph", "llama-index-core", "httpx", "pymilvus", "celery"):
+    for name in ("fastapi", "sqlalchemy", "langgraph", "llama-index-core", "httpx", "pymilvus", "celery",
+                 "langextract", "z3-solver"):
         try:
             packages[name] = version(name)
         except PackageNotFoundError:
@@ -94,7 +100,8 @@ def freeze_execution(settings, snapshot, question, context, memory_context=None,
     packages, locks = environment_identity()
     code = code_identity()
     prompts = {}
-    for role, (prompt, schema) in {**ROLES, "AnalystFocusedRetry": (ANALYST_FOCUSED_RETRY, Analysis)}.items():
+    extra = {"ExtractFacts": (FACT_PROMPT, Facts)} if settings.structured_facts_enabled else {}
+    for role, (prompt, schema) in {**ROLES, **extra, "AnalystFocusedRetry": (ANALYST_FOCUSED_RETRY, Analysis)}.items():
         if (settings.retrieval_strategy == "facet_context" and settings.facet_neighbor_mode == "conditional"
                 and role in {"Analyst", "AnalystFocusedRetry", "EvidenceGate", "Verifier"}):
             prompt = f"{prompt}\n{CONTEXT_GUIDANCE}"

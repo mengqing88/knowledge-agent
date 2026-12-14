@@ -20,14 +20,15 @@ def pending_jobs(db):
     return runs + versions
 
 
-def admit_job(db, settings, owner_id=None):
+def admit_job(db, settings, owner_id=None, *, background=False):
     # Caller holds lock_workload until commit/rollback, and checks idempotency first.
-    if pending_jobs(db) >= settings.max_pending_jobs:
+    reserve = int(background and settings.review_priority_seconds > 0)
+    if pending_jobs(db) >= max(1, settings.max_pending_jobs - reserve):
         raise DomainError("任务队列已满，请稍后重试", 429, "queue_full")
     if owner_id is not None:
         count = db.scalar(select(func.count()).select_from(QuestionRun).where(
             QuestionRun.owner_id == owner_id, QuestionRun.status.in_(["queued", "running"])))
-        if count >= settings.max_pending_runs_per_user:
+        if count >= max(1, settings.max_pending_runs_per_user - reserve):
             raise DomainError("你的待处理问题已达上限，请等待或取消已有任务", 429, "user_queue_full")
 
 

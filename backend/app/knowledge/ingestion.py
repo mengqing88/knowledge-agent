@@ -13,7 +13,7 @@ from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
 import pymupdf
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 from app.core.errors import BudgetExhausted, DomainError, InterruptedRun, ProviderError
 from app.core.models import (
@@ -26,9 +26,11 @@ from app.core.models import (
     SourceBlock,
     uid,
 )
+from app.jobs.services import transition_task
 from app.knowledge.chunking import VERSION as CHUNK_CONFIG
 from app.knowledge.chunking import ChunkPolicy, split_blocks
 from app.knowledge.llama_rag import embed_chunks, index_chunks
+from app.knowledge.vector_cleanup import track_collection
 from app.knowledge.vector_store import collection_name, production_store
 
 PARSE_CONFIG = f"multiformat-v7-pymupdf-{pymupdf.VersionBind}"
@@ -852,6 +854,7 @@ def ingest_version(session_factory, settings, provider, version_id: str, attempt
             db.add_all(chunk_rows)
             db.flush()
             if db.bind.dialect.name == "postgresql":
+                pending_collection = track_collection(session_factory, db, settings, index)
                 owned_store = vector_store is None
                 store = vector_store or production_store(settings, db)
                 try:
@@ -859,27 +862,19 @@ def ingest_version(session_factory, settings, provider, version_id: str, attempt
                 finally:
                     if owned_store:
                         store.close()
-            if db.bind.dialect.name == "postgresql":
-                from sqlalchemy import func
                 db.execute(update(Chunk).where(Chunk.index_revision_id == index.id).values(
                     search_vector=func.to_tsvector("simple", Chunk.text)))
+                db.delete(pending_collection)
         elif db.bind.dialect.name == "postgresql" and (
                 existing.vector_backend != "milvus" or not existing.vector_collection):
             raise ProviderError("已有索引尚未迁入 Milvus，请先运行 migrate-vectors", "vector_store_config")
         check()
-        version.status = "ready"
+        transition_task(version, "ready", expected_attempt=attempt)
         # Publish the replacement only when parsing and indexing both succeeded.
         # A failed update leaves the previous version available.
         db.flush()
-        newest_ready = db.scalar(select(PaperVersion.id).where(
-            PaperVersion.paper_id == paper.id, PaperVersion.status == "ready").order_by(
-            PaperVersion.created_at.desc(), PaperVersion.id.desc()).limit(1))
-        if newest_ready == version.id:
-            db.execute(update(PaperVersion).where(PaperVersion.paper_id == paper.id,
-                                                 PaperVersion.id != version.id).values(is_active=False))
-            version.is_active = True
-        else:
-            version.is_active = False
+        from app.knowledge.publications import finish_index
+        finish_index(db, paper, version, parse_id)
         version.page_count = page_count
         version.warnings = warnings
         version.error = None

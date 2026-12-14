@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     role_output_token_limits: dict[str, StrictInt] = Field(default_factory=dict)
     reranker_backend: Literal["llm", "rerank_api"] = "llm"
     retrieval_strategy: Literal["legacy", "facet_context"] = "facet_context"
+    adaptive_retrieval: Literal["off", "shadow", "active"] = "shadow"
     facet_neighbor_mode: Literal["whole", "conditional"] = "whole"
     local_reranker_python: str = str(ROOT / "tmp" / "rag-reranker-env" /
                                      ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
@@ -51,9 +52,17 @@ class Settings(BaseSettings):
     max_workflow_tool_calls: int = Field(2, ge=1, le=5)
     max_external_evidence_chars: int = Field(10000, ge=500, le=20000)
     provider_quota_enabled: bool = True
+    langfuse_enabled: bool = False
+    langfuse_base_url: str = "http://127.0.0.1:3000"
+    langfuse_public_key: str = Field("", repr=False, exclude=True)
+    langfuse_secret_key: str = Field("", repr=False, exclude=True)
+    policy_cache_enabled: bool = False
+    structured_facts_enabled: bool = False
+    policy_cache_ttl: int = Field(1800, ge=30, le=86400)
     provider_quota_redis_url: str = "redis://127.0.0.1:56379/0"
     provider_quota_namespace: str = Field("paperqa_model_quota", pattern=r"^[A-Za-z0-9_-]{1,60}$")
     provider_quota_rpm: int = Field(60, ge=1, le=10000)
+    provider_max_inflight: int = Field(4, ge=1, le=1000)
     provider_quota_tpm: int = Field(400000, ge=100, le=10000000)
     embedding_api_key: str = ""
     embedding_base_url: str = ""
@@ -91,12 +100,15 @@ class Settings(BaseSettings):
     model_timeout_seconds: int = Field(300, ge=5, le=1500)
     provider_max_retries: int = Field(1, ge=0, le=2)
     provider_backoff_seconds: float = Field(0.5, ge=0, le=5)
+    provider_full_jitter: bool = True
+    provider_backoff_cap_seconds: float = Field(120, ge=20, le=600, allow_inf_nan=False)
     provider_backoff_jitter: float = Field(.25, ge=0, le=1, allow_inf_nan=False)
     circuit_failure_threshold: int = Field(3, ge=1, le=20)
     circuit_cooldown_seconds: float = Field(30, ge=1, le=300)
     max_pending_jobs: int = Field(40, ge=1, le=1000)
     max_pending_runs_per_user: int = Field(10, ge=1, le=100)
     max_running_jobs: int = Field(2, ge=1, le=32)
+    review_priority_seconds: int = Field(30, ge=0, le=3600)
     max_job_attempts: int = Field(3, ge=1, le=10)
     max_ingest_seconds: int = Field(600, ge=15, le=3600)
     # Minimum seconds between database status probes inside pure compute loops.

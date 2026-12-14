@@ -32,10 +32,18 @@ dependencies = [
   "openpyxl>=3.1,<4",
   "mcp>=1.30,<2",
   "jsonschema>=4.23,<5",
+  "langextract>=1.7.2,<2",
+  "z3-solver>=4.13,<5",
+  "opentelemetry-proto>=1.30,<2",
 ]
 
 [dependency-groups]
-dev = ["pytest>=8.3,<10", "ruff>=0.9,<1", "reportlab>=4.2,<5"]
+dev = [
+    "pytest>=8.3,<10",
+    "ruff>=0.9,<1",
+    "reportlab>=4.2,<5",
+    "hypothesis>=6,<7",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["backend/app"]

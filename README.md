@@ -113,6 +113,22 @@ uv pip install --python tmp/rag-reranker-env/Scripts/python.exe -r evaluation/re
 
 可以通过 `LOCAL_RERANKER_PYTHON`、`LOCAL_RERANKER_MODEL` 和 `LOCAL_RERANKER_DEVICE` 指向已有推理资源。使用 `RETRIEVAL_STRATEGY=legacy` 可切换到旧检索流程，改完后重启服务。启动脚本同时管理 API、Celery worker 和 beat。
 
+## 制度检查与策略回放
+
+在「扩展 → 制度演进工作台」中，可在发布预演查看费用上下限冲突及原文，在智能调度补全身份和地区，并对照快速路径与完整核验的历史结果。普通上传仍在索引成功后直接生效。需要发布前检查时请上传草案。
+
+本轮升级包含数据库迁移 `0025`。Langfuse 上报、额外事实抽取调用和已审核答案缓存默认关闭。详见[演示、配置与适用范围](docs/guides/制度检查与策略回放.md)。
+
+## 模型限流与任务恢复
+
+默认开启共享配额（`PROVIDER_QUOTA_ENABLED=true`）。多个 Worker 使用相同的 Redis 地址、命名空间、模型服务地址和 API Key 时，共享冷却时间与并发额度。默认最多同时发出 4 个请求（`PROVIDER_MAX_INFLIGHT`）。收到 HTTP 429 后，同一冷却窗口内只将上限减半一次，最低为 1。冷却结束后，成功请求达到当前上限且至少有 2 次时，上限回升 1。
+
+服务端给出有效的 `Retry-After` 时优先遵守。缺少该值时，系统按重试次数和共享限流记录计算指数退避，默认启用全抖动（`PROVIDER_FULL_JITTER=true`），本地计算的等待上限为 120 秒（`PROVIDER_BACKOFF_CAP_SECONDS`）。默认配置下，`token.sensenova.cn` 首次返回无等待提示的 429 时，会在 20 到 40 秒内随机等待。
+
+证据检查、答案生成或核验遇到持续限流或熔断时，若还有尝试次数和时间预算，任务会保留阶段输入并延后入队，释放 Worker。恢复前重新核对访问权限、索引与引文，原任务的时间和 Token 预算继续生效。核验中断时可复用草稿。升级前建议先让在途任务结束，再同步更新 API 和 Worker，避免运行清单中的代码版本与实际版本不一致。
+
+问答结束后，提问者可在有重试、恢复或明显等待的回答中展开「模型调用」，查看限流次数、等待时间、HTTP 重试成功次数及已知 Token 用量。阶段恢复次数和用量未知的重试会单独显示。
+
 ## 目录
 
 | 路径 | 内容 |
